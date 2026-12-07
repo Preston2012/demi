@@ -350,9 +350,9 @@ if [ -n "$LAUNCHER" ] && [ -f "$LAUNCHER" ]; then
     case "$V" in
       LOG|ARGS|PATH|HOME|NODE_ENV|DEMIURGE_API_KEY|DB_PATH|LOG_LEVEL|EXIT|LIMIT_QA|RERANK|GATING|REQUIRED_ENV|REQ|KEY|VAL|LAUNCHER_HAS|SHELL_HAS|SHELL_VAL|RECENT|BUDGET_INFO) continue ;;
     esac
-    # Killed flags set defensively to false. the private golden-config check reads them, no src/ consumer needed.
+    # Killed flags set defensively to false. The private golden-config check reads them, no src/ consumer needed.
     case "$V" in
-      BRUTE_FORCE_ENABLED|RAR_ENABLED) info "$V kill-sentinel (verify-golden checks)"; continue ;;
+      BRUTE_FORCE_ENABLED|RAR_ENABLED) info "$V kill-sentinel (checked by the private golden-config check)"; continue ;;
     esac
     HITS=$(grep -rl "process\.env\.$V" src/ scripts/ 2>/dev/null | head -1)
     if [ -z "$HITS" ]; then
