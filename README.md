@@ -27,7 +27,7 @@ The full list is in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 ## What this repository holds
 
-The engine source (`src/`), its operational and benchmark scripts (`scripts/`), and its documentation (`docs/`), published under the curation rules of the engine's release script. The test suite (3,536 tests at this snapshot), the benchmark fixtures and the engine's internal records stay in the private engine repository, where they run in CI on every change.
+The engine source (`src/`), its operational and benchmark scripts (`scripts/`), and its documentation (`docs/`), published under the curation rules of the engine's release script. The test suite (3,536 tests at this snapshot), the dataset-derived benchmark fixtures and the engine's internal records stay in the private engine repository, where they run in CI on every change.
 
 Two consequences. The benchmark scripts run only once you supply the datasets yourself; the fixtures they expect are not here. And the optional calibrated adjudicator (off by default) reads its reason-code definitions from `data/track-a-eval/reason-code-definitions.md`, which is not published, so leave `CALIBRATED_ADJUDICATOR_ENABLED` unset.
 
