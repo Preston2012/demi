@@ -7,7 +7,7 @@
  *
  * Engine prod DB never sees these rows, the corpus lives only as
  * append-only flat files so the existing S75 telemetry-archive cron
- * on CAX11/CAX21 can compress + scp to Baseline + push to R2 without
+ * on CAX11/CAX21 can compress and copy off the host without
  * needing to touch the live DB.
  *
  * The path root is overridable via TRACK_A_TELEMETRY_DIR for tests and
@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import type { AttemptRecord } from '../llm/provider-chain.js';
+import { contentCaptureArmed, contentHash } from '../config/content-capture.js';
 
 export interface AdjudicationTelemetryRow {
   ts: string;
@@ -49,6 +50,60 @@ export interface AdjudicationTelemetryRow {
   rationale: string;
   latency_ms: number;
   provider_chain_attempts: AttemptRecord[];
+}
+
+/**
+ * S291 / F-007: what actually reaches the file when content capture is off.
+ *
+ * The caller still builds the whole row; the free-text fields are dropped on
+ * the way to disk and a hash of the claim is written in their place. This file
+ * is the Stage 2 training corpus, so when a bench arms
+ * DEMIURGE_BENCH_CONTENT_CAPTURE it gets the row unchanged. Nothing erases
+ * this directory, which is why the default is the stripped shape rather than
+ * the useful one.
+ */
+export type AdjudicationTelemetryLine = Omit<
+  AdjudicationTelemetryRow,
+  'raw_window_text' | 'claim_text' | 'claim_subject' | 'existing_memory_subjects' | 'rationale' | 'rule_hits'
+> &
+  Partial<Pick<AdjudicationTelemetryRow, 'raw_window_text' | 'claim_text' | 'claim_subject' | 'rationale'>> & {
+    existing_memory_subjects?: string[];
+    rule_hits?: string[];
+    /** Joins a row to the claim that produced it without carrying the claim. */
+    claim_text_hash: string;
+    /** B6: how many rule hits the teacher returned, which is what a count needs. */
+    rule_hits_count: number;
+    /** B6: groups rows by the hits without carrying their words. */
+    rule_hits_hash: string;
+  };
+
+/**
+ * Strip the fields that carry somebody's words, unless a bench asked for them.
+ *
+ * B6: `rule_hits` joined the stripped set. The teacher prompt asks for them as
+ * "short strings describing what triggered each code", which is the model
+ * writing about the claim, and S291 had left them in every row.
+ */
+export function redactAdjudicationRow(row: AdjudicationTelemetryRow): AdjudicationTelemetryLine {
+  const { raw_window_text, claim_text, claim_subject, existing_memory_subjects, rationale, rule_hits, ...rest } = row;
+
+  const line: AdjudicationTelemetryLine = {
+    ...rest,
+    claim_text_hash: contentHash(claim_text),
+    rule_hits_count: rule_hits.length,
+    rule_hits_hash: contentHash(JSON.stringify(rule_hits)),
+  };
+  if (!contentCaptureArmed()) return line;
+
+  return {
+    ...line,
+    raw_window_text,
+    claim_text,
+    claim_subject,
+    existing_memory_subjects,
+    rationale,
+    rule_hits,
+  };
 }
 
 const DEFAULT_DIR = '/var/log/demiurge';
@@ -123,7 +178,7 @@ export function writeAdjudicationTelemetry(row: AdjudicationTelemetryRow): void 
     return;
   }
   try {
-    const line = JSON.stringify(row) + '\n';
+    const line = JSON.stringify(redactAdjudicationRow(row)) + '\n';
     appendFileSync(path, line, { encoding: 'utf-8' });
   } catch (err) {
     if (!_warnedOnce) {
@@ -136,12 +191,12 @@ export function writeAdjudicationTelemetry(row: AdjudicationTelemetryRow): void 
 
 /** Test helper: read back the daily file as parsed rows. Returns [] if
  *  the file doesn't exist. */
-export function _readAdjudicationTelemetryForDate(forDate?: Date): AdjudicationTelemetryRow[] {
+export function _readAdjudicationTelemetryForDate(forDate?: Date): AdjudicationTelemetryLine[] {
   const path = dailyPath(forDate);
   if (!path || !existsSync(path)) return [];
   const text = readFileSync(path, 'utf-8');
   return text
     .split('\n')
     .filter((l) => l.length > 0)
-    .map((l) => JSON.parse(l) as AdjudicationTelemetryRow);
+    .map((l) => JSON.parse(l) as AdjudicationTelemetryLine);
 }

@@ -23,7 +23,7 @@
 
 import {
   buildRecords,
-  selectLatestRuns,
+  selectLatestRunsAtBaselineConfig,
   applyAbstention,
   computeVariance,
   loadBaseline,
@@ -61,7 +61,21 @@ function main(): void {
   const built = buildRecords(results, { correctThreshold, ...(bench ? { bench } : {}) });
   applyAbstention(built.records, {});
 
-  const fresh = selectLatestRuns(built.records);
+  // Compare like to like, where LIKE IS DEFINED BY THE BASELINE.
+  //
+  // Two defects put a treatment run in front of this gate. selectLatestRuns
+  // takes a fingerprint map precisely so an experiment cannot become the
+  // product number, and this call site never passed it, so the latest run won
+  // whatever it was. And passing it would not have helped: 0 of the archive's
+  // 133 fingerprints are marked golden, because S102 correctly tightened
+  // isGolden to require the retrieval weights and to treat an unrecorded weight
+  // as not-golden, which is every file written before weight recording. A label
+  // nothing sets is not a filter.
+  //
+  // So this selects against the baseline's own fingerprints, which are the
+  // definition of the configuration being gated and cannot drift from it.
+  const baselineFps = new Set(baseline.entries.map((e) => e.config_fingerprint));
+  const fresh = selectLatestRunsAtBaselineConfig(built.records, baselineFps);
   const variance = computeVariance(built.records);
 
   const result = evaluateGate({
@@ -74,6 +88,22 @@ function main(): void {
   process.stdout.write(summarizeBaseline(baseline) + '\n');
   process.stdout.write(`gate matched baseline cells: ${result.matchedCells}\n\n`);
   process.stdout.write(formatGateResult(result) + '\n');
+
+  // ORDER MATTERS. matchedCells === 0 is the generic symptom and "not comparable
+  // to this run" is the specific cause, so the specific one reports first.
+  // Otherwise a config mismatch renders as "stale or mis-pinned baseline" and
+  // sends a reader to check the pin, which is the one thing that is not wrong.
+  if (result.unjudgeable.length > 0 && result.failures.length === 0) {
+    process.stderr.write(
+      `GATE CANNOT JUDGE: ${result.unjudgeable.length} group(s) have baseline entries that are not ` +
+        `comparable to this run. This is neither green nor a regression: nothing was compared, so ` +
+        `nothing about this tree has been verified.\n`,
+    );
+    for (const u of result.unjudgeable) {
+      process.stderr.write(`  ${u.bench}/${u.qtier}: ${u.reason}\n`);
+    }
+    process.exit(3);
+  }
 
   // Self-check: a baseline that matches zero fresh cells is gating nothing -
   // exactly the stale/mis-pinned failure mode R29-N1 caught. Hard-fail rather

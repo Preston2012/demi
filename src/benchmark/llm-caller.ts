@@ -4,5 +4,5 @@
  * This file remains as a back-compat re-export, every existing bench runner
  * imports `callLLM` from this path and continues to work unchanged.
  */
-export { callLLM, callLLMWithConfidence } from '../llm/client.js';
+export { callLLM, callLLMWithConfidence, supportsLogprobs } from '../llm/client.js';
 export type { LLMConfidenceResult, CallLLMWithConfidenceOpts } from '../llm/client.js';

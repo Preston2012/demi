@@ -74,7 +74,23 @@ key without data loss.
 7. **Smoke test.** A trivial read via the CLI or REST admin endpoint
    confirms decryption works end-to-end.
 
-8. **Retire the old key.** Wipe it from any place it was stored
+8. **Re-seal the audit snapshots, before the old key is gone.** Since
+   B6 the audit snapshots in `BACKUP_PATH` (and `AUDIT_SNAPSHOT_DIR`, if
+   set) are sealed under a key derived from `DEMIURGE_DB_KEY`. Retiring the
+   old key without this step leaves every one of them unreadable. Run it
+   on a copy first, then in place:
+   ```bash
+   npx tsx scripts/migrate-audit-snapshots.ts --src <SNAPSHOT_DIR> --in-place --apply --i-have-a-backup <BACKUP_OF_SNAPSHOT_DIR>
+   ```
+   with `DEMIURGE_DB_KEY` set to the new key and `DEMIURGE_OLD_DB_KEY` to
+   the current one, both read into the environment from your secret store
+   (or pass `--store-key-file` and `--old-store-key-file`), never typed on a
+   command line you keep in history. The run names any snapshot that
+   opens under neither key and exits 1; a clean run exits 0.
+   `telemetry.db` and `cache.db` open under the same key, so rekey them the
+   same way or remove them and let them rebuild.
+
+9. **Retire the old key.** Wipe it from any place it was stored
    (operator notes, scratch files, terminal history). Keep the
    pre-rekey backup until the next backup cycle confirms the rotated
    DB is healthy, then destroy the backup as well, it still holds

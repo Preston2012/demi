@@ -2,14 +2,20 @@ import { randomUUID } from 'node:crypto';
 
 import type Database from 'better-sqlite3-multiple-ciphers';
 
-import { computeEntryHash } from '../audit-log.js';
+import { computeEntryHash, HASH_SCHEME_CUTOVER_KEY } from '../audit-log.js';
+import { installProposalBounds } from './proposal-bounds.js';
+import { installTextBounds } from './text-bounds.js';
+// S86: pure subject-normalizer reused to backfill canonical_subject. This is a
+// stateless helper (no schema-layer coupling), the same function the write path
+// uses, so the backfilled values match what new writes persist.
+import { normalizeSubject } from '../../write/subject-cardinality.js';
 
 /**
  * Schema version stamped into system_metadata by runMigrations (R29 WB-1).
  * Bump when a future migration changes the on-disk shape in a way the
  * verifier or operators need to reason about.
  */
-export const SCHEMA_VERSION = '2026-06-r29-wb';
+export const SCHEMA_VERSION = '2026-08-packet-h-vec-cosine';
 
 /**
  * Stable identifier for the epoch-migration logic, recorded in the epoch
@@ -114,6 +120,79 @@ export function runMigrations(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_memories_created_at ON memories(created_at);
     CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at);
     CREATE INDEX IF NOT EXISTS idx_memories_supersedes ON memories(supersedes) WHERE supersedes IS NOT NULL;
+
+    -- Packet H tier 1c: the supersession relation, in full.
+    --
+    -- memories.supersedes is a single nullable UUID, but one write can supersede
+    -- several older values at once (a subject with three stale entries, or a
+    -- consensus round that invalidates a set). Storing only one of them would
+    -- make the relation lossy the moment it started being recorded at all.
+    -- Widening the column to a JSON array instead would break its Zod type,
+    -- rowToRecord, the partial index above and every existing reader --
+    -- including buildConflictTagMap, which reads it as a scalar and is
+    -- explicitly out of scope for this packet.
+    --
+    -- So: the scalar column keeps the PRIMARY superseded id, which is what the
+    -- existing readers want and have never had, and this table carries every
+    -- edge. Same shape Packet G used for assertion_slot_keys beside
+    -- assertion_triples, and for the same reason.
+    CREATE TABLE IF NOT EXISTS memory_supersedes (
+      new_id TEXT NOT NULL,
+      old_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      superseded_at TEXT NOT NULL,
+      PRIMARY KEY (new_id, old_id),
+      FOREIGN KEY (new_id) REFERENCES memories(id) ON DELETE CASCADE,
+      FOREIGN KEY (old_id) REFERENCES memories(id) ON DELETE CASCADE
+    );
+    -- Reverse lookup: "what replaced this fact?" is the question a correction
+    -- trail asks, and it reads old_id, which the PK cannot serve.
+    CREATE INDEX IF NOT EXISTS idx_memory_supersedes_old ON memory_supersedes(old_id);
+    CREATE INDEX IF NOT EXISTS idx_memory_supersedes_user ON memory_supersedes(user_id, superseded_at);
+
+    -- F29 trust model. A write that is not approved invalidates nothing. The
+    -- rows it would supersede are recorded here in the insert's transaction and
+    -- applied when the row is confirmed, or dropped when it is rejected. Before
+    -- this a quarantined write set invalid_at on approved facts at once, and
+    -- rejecting it did not bring them back.
+    CREATE TABLE IF NOT EXISTS pending_supersessions (
+      new_id TEXT NOT NULL,
+      old_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      supersede_at TEXT NOT NULL,
+      at_source TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      old_claim_sha256 TEXT,
+      new_claim_sha256 TEXT,
+      PRIMARY KEY (new_id, old_id),
+      FOREIGN KEY (new_id) REFERENCES memories(id) ON DELETE CASCADE,
+      FOREIGN KEY (old_id) REFERENCES memories(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_supersessions_old ON pending_supersessions(old_id);
+    CREATE INDEX IF NOT EXISTS idx_pending_supersessions_user ON pending_supersessions(user_id);
+
+    -- F29 trust model. What an agent credential writes. A proposal is not a
+    -- memory: it has no vector, triple, facet, tag or STONE message, and no
+    -- read path serves it except the two review tools. Only the claim and the
+    -- subject are kept. Accepting one runs the ordinary write then.
+    CREATE TABLE IF NOT EXISTS memory_proposals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      claim TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      claim_hash TEXT NOT NULL,
+      writer TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
+      created_at TEXT NOT NULL,
+      decided_at TEXT,
+      decided_by TEXT,
+      decision_reason TEXT,
+      memory_id TEXT,
+      edited_claim TEXT,
+      attempt_token TEXT,
+      edited_by TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_memory_proposals_user_status ON memory_proposals(user_id, status, created_at);
     CREATE INDEX IF NOT EXISTS idx_memories_permanence ON memories(permanence_status) WHERE deleted_at IS NULL;
 
     -- Hub-and-spoke indexes
@@ -793,6 +872,36 @@ export function runMigrations(db: Database.Database): void {
     );
   }
 
+  // S86 (F-D2-3): canonical_subject for an indexed, complete supersession scan.
+  // The old conflict scan was searchFTS(subject, 20): top-20 BM25 hits on the
+  // subject token, so at scale the true conflicting fact ranks below the cut and
+  // supersession is silently skipped. Persisting normalizeSubject(subject) lets
+  // findConflicts do an indexed, current-only lookup with no top-N cap, and lets
+  // synonym surfaces ("city" / "location") collapse to one canonical key.
+  // Idempotent. Safe to re-run on existing databases.
+  const colsS86 = db.pragma('table_info(memories)') as { name: string }[];
+  if (!colsS86.some((c) => c.name === 'canonical_subject')) {
+    db.exec(`ALTER TABLE memories ADD COLUMN canonical_subject TEXT`);
+    db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_memories_user_canonical_subject ON memories(user_id, canonical_subject) WHERE deleted_at IS NULL`,
+    );
+    // Backfill existing rows in JS (one-time, bounded) so historical facts are
+    // reachable by the new canonical scan, not just rows written after upgrade.
+    // Mirrors the valid_at backfill above; uses the same normalizer as the write
+    // path so backfilled and freshly-written values are identical.
+    const toBackfill = db.prepare(`SELECT id, subject FROM memories WHERE canonical_subject IS NULL`).all() as {
+      id: string;
+      subject: string;
+    }[];
+    if (toBackfill.length > 0) {
+      const setCanonical = db.prepare(`UPDATE memories SET canonical_subject = @canonical WHERE id = @id`);
+      const run = db.transaction((rows: { id: string; subject: string }[]) => {
+        for (const r of rows) setCanonical.run({ id: r.id, canonical: normalizeSubject(r.subject) });
+      });
+      run(toBackfill);
+    }
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS entity_index (
       entity_text TEXT NOT NULL,
@@ -806,6 +915,29 @@ export function runMigrations(db: Database.Database): void {
   `);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_entity_index_text ON entity_index(entity_text, user_id)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_entity_index_memory ON entity_index(memory_id)`);
+
+  // S86 backfill (idempotent, runs every boot in milliseconds): entity_index
+  // rows were written under the 'system' default while their memories belong
+  // to real users, and primary entities were stored only as full composites
+  // ("name:facet") that a bare query entity can never equal-match (brain
+  // #4116). Fix ownership first, then materialize the bare name-segment
+  // rows under the corrected owner. OR IGNORE rides the (entity_text,
+  // memory_id) primary key.
+  db.exec(`
+    UPDATE entity_index SET user_id = (
+      SELECT m.user_id FROM memories m WHERE m.id = entity_index.memory_id
+    )
+    WHERE user_id = 'system' AND EXISTS (
+      SELECT 1 FROM memories m
+      WHERE m.id = entity_index.memory_id AND m.user_id != 'system'
+    )
+  `);
+  db.exec(`
+    INSERT OR IGNORE INTO entity_index (entity_text, memory_id, is_primary, user_id, created_at)
+    SELECT substr(entity_text, 1, instr(entity_text, ':') - 1), memory_id, 1, user_id, created_at
+    FROM entity_index
+    WHERE is_primary = 1 AND instr(entity_text, ':') > 1
+  `);
 
   // S59 / TEMPR: nullable session_id + episode_id columns on memories for direct
   // pre-rerank filter speed at retrieval time. Distinct from the normalized
@@ -821,6 +953,73 @@ export function runMigrations(db: Database.Database): void {
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_session ON memories(session_id) WHERE session_id IS NOT NULL`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_episode ON memories(episode_id) WHERE episode_id IS NOT NULL`);
+
+  // S93: origin columns. WHERE a fact came from, as opposed to how it was
+  // classified. `provenance` is a four-value enum and the input `source` is a
+  // three-value enum; neither can hold "the Tuesday standup" or "invoice
+  // 4471.pdf". Three explicit nullable columns rather than one JSON blob so
+  // origin_label stays indexable, which is what a per-source query needs.
+  // NULL on every pre-S93 row and on any write whose caller knows no origin.
+  const colsOrigin = db.pragma('table_info(memories)') as { name: string }[];
+  if (!colsOrigin.some((c) => c.name === 'origin_label')) {
+    db.exec(`ALTER TABLE memories ADD COLUMN origin_label TEXT`);
+  }
+  if (!colsOrigin.some((c) => c.name === 'origin_uri')) {
+    db.exec(`ALTER TABLE memories ADD COLUMN origin_uri TEXT`);
+  }
+  if (!colsOrigin.some((c) => c.name === 'origin_observed_at')) {
+    db.exec(`ALTER TABLE memories ADD COLUMN origin_observed_at TEXT`);
+  }
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_memories_origin_label
+       ON memories(user_id, origin_label) WHERE origin_label IS NOT NULL`,
+  );
+
+  // D399-4: the claim a pending supersession was weighed against, as a hash.
+  // Approval retires the old fact only while it still says this. NULL on rows
+  // recorded before the column existed, which are applied as before.
+  const colsPending = db.pragma('table_info(pending_supersessions)') as { name: string }[];
+  if (!colsPending.some((c) => c.name === 'old_claim_sha256')) {
+    db.exec(`ALTER TABLE pending_supersessions ADD COLUMN old_claim_sha256 TEXT`);
+  }
+  // Codex 4589141984: the claim of the pending row itself when the supersession was
+  // recorded. Correcting the row before it is confirmed changes it, and the
+  // supersession was computed for the original text. NULL applies as before.
+  if (!colsPending.some((c) => c.name === 'new_claim_sha256')) {
+    db.exec(`ALTER TABLE pending_supersessions ADD COLUMN new_claim_sha256 TEXT`);
+  }
+
+  // D399-3: the exact text an accept approved, stored with the decision. A
+  // database created at an earlier head of this table has no such column.
+  const colsProposals = db.pragma('table_info(memory_proposals)') as { name: string }[];
+  if (!colsProposals.some((c) => c.name === 'edited_claim')) {
+    db.exec(`ALTER TABLE memory_proposals ADD COLUMN edited_claim TEXT`);
+  }
+  // D399-2: which accept attempt holds the decision (see decideProposal).
+  if (!colsProposals.some((c) => c.name === 'attempt_token')) {
+    db.exec(`ALTER TABLE memory_proposals ADD COLUMN attempt_token TEXT`);
+  }
+  // PR 399 (Opus check M3): who wrote the edited text, stored in the same UPDATE as
+  // edited_claim, so the two-party rule reads a column and not the audit text.
+  if (!colsProposals.some((c) => c.name === 'edited_by')) {
+    db.exec(`ALTER TABLE memory_proposals ADD COLUMN edited_by TEXT`);
+  }
+  // PR 399 class close: the store itself refuses a proposal value past its
+  // retention bound, whichever statement wrote it. After the columns exist,
+  // because the triggers name every column.
+  installProposalBounds(db);
+
+  // S94: the read path calls getRecentCorrections on EVERY retrieval, and its
+  // cost was a function of total row count rather than of how many corrections
+  // exist. This partial index carries only invalidated rows, which is a small
+  // fraction of any store, and serves both halves of the rewritten query: the
+  // existence guard (user_id lookup) and the corrected-subject set (user_id,
+  // subject). A store with no corrections answers from an empty index instead
+  // of scanning the table.
+  db.exec(
+    `CREATE INDEX IF NOT EXISTS idx_memories_invalidated
+       ON memories(user_id, subject) WHERE invalid_at IS NOT NULL AND deleted_at IS NULL`,
+  );
 
   // D1 + A7 (S72): additive-only audit columns for write-time temporal resolution.
   // raw_claim preserves the original phrasing when the resolver mutates a claim;
@@ -866,6 +1065,80 @@ export function runMigrations(db: Database.Database): void {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_triple_subject   ON assertion_triples(subject)`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_triple_assertion ON assertion_triples(assertion_id)`);
 
+  // Packet D: canonical grouping key, `entities.canonical_key + '::' + slot`.
+  // Nullable and never backfilled at boot: the backfill is flag gated and
+  // potentially expensive, so it stays an opt in CLI
+  // (scripts/backfill-slot-keys.ts). Written at write time only when
+  // SLOT_KEY_ENABLED=true, so with the flag unset every existing path is byte
+  // identical and the column stays null, which is what makes this ablatable.
+  //
+  // NULL means "not comparable", which is deliberately NOT the same as a
+  // residual 'other' bucket. See the argument on buildSlotKey in
+  // src/plan/slot-vocabulary.ts: a key that groups an entity's entire
+  // unclassified tail is worse than no key at all.
+  //
+  // Distinct from `fact_facets.slot_key` and `episodes.slot_key`, which are
+  // facet slots within a fact kind and have no entity half. The two are never
+  // joined and the column is always table qualified.
+  //
+  // Nothing in this packet READS this column.
+  const colsSlotKey = db.pragma('table_info(assertion_triples)') as { name: string }[];
+  if (!colsSlotKey.some((c) => c.name === 'slot_key')) {
+    db.exec(`ALTER TABLE assertion_triples ADD COLUMN slot_key TEXT`);
+  }
+  // Outside the guard so it self heals on a database where the column exists but
+  // the index was dropped. Partial, so it costs nothing while the flag is off.
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_triple_slot_key ON assertion_triples(slot_key) WHERE slot_key IS NOT NULL`);
+
+  // Packet G: every resolvable candidate, not one per assertion.
+  //
+  // The classifier offers a mean of 3.00 candidates per memory and
+  // `assertion_triples.slot_key` can hold exactly one, so 17 of 24 superseding-pair
+  // misses were COVERAGE misses rather than disagreements. This table holds the rest.
+  //
+  // `assertion_triples.slot_key` keeps holding the rank 0 key and is NOT touched, so
+  // every existing reader keeps its current behaviour and the whole packet is
+  // reversible by ignoring one table.
+  //
+  // `rank` is the classifier's ordering, most load-bearing first, with rank 0 being
+  // the candidate `pair` selected (which is not necessarily the model's first: the
+  // keyable-candidate rule reorders). A candidate that does not resolve leaves a GAP
+  // in the ranks rather than renumbering, because renumbering would claim the model
+  // ranked something it did not.
+  //
+  // `user_id` is denormalized from `memories.user_id` for the same reason
+  // `entity_index` denormalizes it: `assertion_triples` has none and every scoped
+  // read would otherwise need the join.
+  //
+  // Nothing READS this table. Written only by scripts/backfill-slot-keys.ts under
+  // --multi-key, which is default off.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS assertion_slot_keys (
+      assertion_id TEXT NOT NULL,
+      slot_key     TEXT NOT NULL,
+      rank         INTEGER NOT NULL,
+      user_id      TEXT NOT NULL DEFAULT 'system',
+      created_at   TEXT NOT NULL,
+      PRIMARY KEY (assertion_id, slot_key),
+      FOREIGN KEY (assertion_id) REFERENCES memories(id) ON DELETE CASCADE
+    );
+  `);
+  // Outside any guard so it self heals on a database where the table exists but the
+  // index was dropped, the same reason idx_triple_slot_key sits outside its guard.
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_assertion_slot_keys_key ON assertion_slot_keys(slot_key)`);
+
+  // T-652: id-only tombstone for a memory its owner deleted. No column holds
+  // text, because a tombstone that kept the claim would be a second copy of
+  // exactly what the owner asked to have removed.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memory_tombstones (
+      memory_id  TEXT PRIMARY KEY,
+      user_id    TEXT NOT NULL,
+      deleted_at TEXT NOT NULL
+    );
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_tombstones_user ON memory_tombstones(user_id)`);
+
   // ============================================================
   // R29 WB-1: integrity epoch + per-user chain head (F-D6-1 / F-D6-3,
   // R29-N7 / R29-N8). One migration, idempotent, safe on both a fresh DB
@@ -886,7 +1159,22 @@ export function runMigrations(db: Database.Database): void {
   // marker is written and the plain per-user verifier path is used unchanged
   // (this also keeps the existing fresh-DB tests' entry counts intact).
   // ============================================================
+  // F-013: stamped BEFORE the epoch marker is written, so the marker is held
+  // to the new scheme like any other row this engine writes today. Everything
+  // already in audit_log at this point predates identity binding and keeps the
+  // hash it was written with.
+  stampHashSchemeCutover(db);
+
   runChainEpochMigration(db);
+
+  // PR 399 (Codex, reason length): audit_log, memory_versions and
+  // audit_tombstones hold the reasons and details a review or client call
+  // writes, and the store refuses a value past its bound whichever statement
+  // wrote it. Installed last (Opus check L1): after every column of all three
+  // exists, and after the epoch marker, whose details carry every tenant's
+  // pre-epoch chain head and so grow with the tenant count. With the triggers
+  // ahead of it, a store of 100 or more tenants failed to start.
+  installTextBounds(db);
 }
 
 /**
@@ -923,6 +1211,25 @@ export function runChainEpochMigration(db: Database.Database): void {
   `);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_audit_tombstones_hash ON audit_tombstones(deleted_through_hash)`);
 
+  // B4: the idempotency ledger for the audited-write envelope. A write that
+  // carries a key records the key with the record and the audit row it
+  // produced, inside the same transaction as both. A retry on that key returns
+  // what the first call produced instead of writing a second record or a second
+  // audit row, and a retry that lost a race finds the winner's row already here.
+  //
+  // Scoped by user because the key is caller-controlled: two tenants using the
+  // same string are two different writes.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS write_idempotency (
+      user_id         TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      memory_id       TEXT,
+      audit_id        TEXT NOT NULL,
+      created_at      TEXT NOT NULL,
+      PRIMARY KEY (user_id, idempotency_key)
+    );
+  `);
+
   // Stamp the schema version (upsert so a re-run reflects the current value).
   db.prepare(
     `INSERT INTO system_metadata (key, value, updated_at)
@@ -941,8 +1248,7 @@ export function runChainEpochMigration(db: Database.Database): void {
   if (legacyCount === 0 || epochCount > 0) return;
 
   const headRow = db.prepare(`SELECT hash FROM audit_log ORDER BY rowid DESC LIMIT 1`).get() as
-    | { hash: string }
-    | undefined;
+    { hash: string } | undefined;
   const rangeRow = db.prepare(`SELECT MIN(rowid) AS lo, MAX(rowid) AS hi FROM audit_log`).get() as {
     lo: number;
     hi: number;
@@ -970,8 +1276,12 @@ export function runChainEpochMigration(db: Database.Database): void {
   // previousHash is the legacy global head. Recomputing this hash and
   // confirming previousHash === legacyGlobalHead is how the verifier proves
   // the boundary was not forged.
+  // F-013: the marker binds its own row id and tenant. It used to be written
+  // in the legacy format, which left the one row whose whole job is to be an
+  // unforgeable boundary as the one row that could be relabeled onto another
+  // tenant and still verify.
   const id = randomUUID();
-  const core = { memoryId: null, action: AUDIT_EPOCH_ACTION, details, timestamp: nowIso };
+  const core = { id, userId: 'system', memoryId: null, action: AUDIT_EPOCH_ACTION, details, timestamp: nowIso };
   const hash = computeEntryHash(core, legacyGlobalHead);
 
   db.prepare(
@@ -981,30 +1291,143 @@ export function runChainEpochMigration(db: Database.Database): void {
 }
 
 /**
+ * F-013: stamp the v2 hash cutover, once per database.
+ *
+ * The value is the highest audit_log rowid that existed the first time this
+ * ran. Rows at or below it were written before identity binding and keep
+ * verifying under the scheme they carry. Rows above it must be v2, so a writer
+ * that reaches the table outside the repository can no longer opt out of
+ * binding the audit row id and the tenant simply by writing a legacy hash.
+ *
+ * A fresh database stamps 0, which means every row it will ever hold must be
+ * v2. That is the right answer for a database born after the cutover, and it
+ * costs no audit row, which is why the cutover is a watermark rather than a
+ * marker row: a marker on every fresh database would change the entry count
+ * every test that counts audit rows depends on.
+ *
+ * Write-once. A re-run must not move it, because moving it forward would
+ * grandfather rows the previous value refused.
+ *
+ * What this does NOT do, and it is filed rather than hidden: system_metadata
+ * is not itself hash-chained, so an operator with write access to the database
+ * can raise the watermark and re-open the legacy window for rows below the new
+ * value. Closing that needs the cutover bound into the chain the way the epoch
+ * marker is, and that costs an audit row on every fresh database. The
+ * guarantee here is that an ordinary append cannot escape the check, not that
+ * a writer who can edit metadata cannot move the line.
+ */
+export function stampHashSchemeCutover(db: Database.Database): void {
+  const existing = db.prepare(`SELECT value FROM system_metadata WHERE key = ?`).get(HASH_SCHEME_CUTOVER_KEY) as
+    { value: string } | undefined;
+  if (existing !== undefined) return;
+
+  const maxRow = db.prepare(`SELECT MAX(rowid) AS hi FROM audit_log`).get() as { hi: number | null };
+  db.prepare(`INSERT INTO system_metadata (key, value, updated_at) VALUES (?, ?, ?)`).run(
+    HASH_SCHEME_CUTOVER_KEY,
+    String(maxRow.hi ?? 0),
+    new Date().toISOString(),
+  );
+}
+
+/**
+ * The float vector tables. All three store unit vectors from the same encoder
+ * and are read through the same distance-to-similarity conversion, so they
+ * migrate together. The `_bit` tables are Hamming over binary vectors, a
+ * genuinely different metric, and are deliberately absent.
+ */
+const FLOAT_VEC_TABLES = ['memories_vec', 'episode_vec', 'summary_vec'] as const;
+
+/**
+ * Packet H tier 1b: read a vec0 table's declared distance metric.
+ *
+ * sqlite-vec has no pragma for this, but the CREATE statement is preserved
+ * verbatim in sqlite_master, and `distance_metric=cosine` appears in it only
+ * when it was declared. A table that does not exist reports null so the caller
+ * can tell "absent" from "L2", which are different situations.
+ */
+export function vecTableMetric(db: Database.Database, table: string): 'l2' | 'cosine' | null {
+  const row = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) as
+    { sql: string | null } | undefined;
+  if (!row?.sql) return null;
+  return /distance_metric\s*=\s*cosine/i.test(row.sql) ? 'cosine' : 'l2';
+}
+
+/**
+ * Packet H tier 1b: rebuild any float vector table still declared as L2.
+ *
+ * CREATE VIRTUAL TABLE IF NOT EXISTS is a no-op against an existing table, so a
+ * store created before this change keeps its L2 metric forever unless it is
+ * rebuilt. A vec0 table cannot be ALTERed, so the rebuild is drop, recreate and
+ * copy the vectors back.
+ *
+ * The vectors themselves do not change and are NOT re-embedded: they are read
+ * out as the raw fp32 blobs sqlite-vec stores and written straight back, so
+ * this is a metric declaration change, not a data change. What it costs is a
+ * full-table rewrite on first open after upgrade, which is why the row count is
+ * logged rather than done quietly.
+ *
+ * Runs inside one transaction per table: a store that dies mid-migration must
+ * come back with the whole old table or the whole new one, never a vec table
+ * holding some fraction of its memories, which would read as silent recall loss.
+ */
+function migrateFloatVecTablesToCosine(db: Database.Database, embeddingDim: number): void {
+  for (const table of FLOAT_VEC_TABLES) {
+    if (vecTableMetric(db, table) !== 'l2') continue;
+
+    const rows = db.prepare(`SELECT id, embedding FROM ${table}`).all() as Array<{
+      id: string;
+      embedding: Buffer;
+    }>;
+
+    const rebuild = db.transaction(() => {
+      db.exec(`DROP TABLE ${table}`);
+      db.exec(`
+        CREATE VIRTUAL TABLE ${table} USING vec0(
+          id TEXT PRIMARY KEY,
+          embedding float[${embeddingDim}] distance_metric=cosine
+        );
+      `);
+      const insert = db.prepare(`INSERT INTO ${table}(id, embedding) VALUES (?, ?)`);
+      for (const r of rows) insert.run(r.id, r.embedding);
+    });
+    rebuild();
+
+    const after = (db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
+    if (after !== rows.length) {
+      // Loud, not swallowed: a short vec table is silent recall loss, and the
+      // only symptom is worse answers.
+      throw new Error(
+        `vec metric migration lost rows in ${table}: had ${rows.length}, rebuilt with ${after}. ` +
+          `The store has NOT been left half-migrated (the rebuild is transactional), but do not run on it until this is understood.`,
+      );
+    }
+    // eslint-disable-next-line no-console
+    console.warn(`[migrations] ${table}: rebuilt L2 -> cosine, ${after} vectors carried over (Packet H tier 1b)`);
+  }
+}
+
+/**
  * Initialize sqlite-vec virtual table.
  * Called separately because sqlite-vec must be loaded as an extension first.
  */
 export function initializeVectorTable(db: Database.Database, embeddingDim: number = 384): void {
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS memories_vec USING vec0(
-      id TEXT PRIMARY KEY,
-      embedding float[${embeddingDim}]
-    );
-  `);
-
-  // R11: Episode and Summary vector tables
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS episode_vec USING vec0(
-      id TEXT PRIMARY KEY,
-      embedding float[${embeddingDim}]
-    );
-  `);
-  db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS summary_vec USING vec0(
-      id TEXT PRIMARY KEY,
-      embedding float[${embeddingDim}]
-    );
-  `);
+  // Packet H tier 1b (S91 A14/A15). These three float tables were created with
+  // no distance_metric, so their MATCH metric was sqlite-vec's default, L2, and
+  // the code read `1 - distance` off them as though it were a cosine. Tier 1a
+  // corrected the arithmetic; declaring the metric makes the table return the
+  // number the code wanted in the first place, so `1 - distance` becomes exactly
+  // right rather than corrected after the fact.
+  //
+  // The binary tables below are Hamming and stay as they are.
+  for (const table of FLOAT_VEC_TABLES) {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${table} USING vec0(
+        id TEXT PRIMARY KEY,
+        embedding float[${embeddingDim}] distance_metric=cosine
+      );
+    `);
+  }
+  migrateFloatVecTablesToCosine(db, embeddingDim);
 
   // R12: Binary quantized vec tables (pre-filter seam for future optimization)
   // Binary vectors: 384-dim = 48 bytes vs 1536 bytes for float32 (32x smaller)

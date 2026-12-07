@@ -139,12 +139,12 @@ export interface CacheEvent {
 
 export interface AuthEvent {
   auth_id: Uuid;
-  trace_id?: Uuid;
+  trace_id?: Uuid | null;
   event: 'success' | 'missing_token' | 'invalid_token' | 'wrong_scope' | 'expired';
-  user_id?: string;
+  user_id?: string | null;
   endpoint?: string;
   reason?: string;
-  ip_excerpt?: string;
+  ip_excerpt?: string | null;
   created_at: IsoTimestamp;
 }
 
@@ -192,9 +192,10 @@ export interface BodyEvent {
 
 /**
  * B1a: per-retrieval event. Captures the candidate-scoring breakdown the
- * weight tuner joins against follow-up turns. `query` is truncated to
- * 500 chars for storage; `query_sha` is the full sha256 so the analyzer
- * can match repeated queries even when truncation collides.
+ * weight tuner joins against follow-up turns. `query_sha` is the full sha256
+ * so the analyzer can match repeated queries. PROD-02: `query` is '' unless
+ * diagnostics capture is armed, and then the first 500 characters, blanked by
+ * the retention sweep after QUERY_TEXT_RETENTION_DAYS.
  */
 export interface RetrievalEvent {
   retrieval_id: Uuid;
@@ -208,8 +209,21 @@ export interface RetrievalEvent {
   candidates_json: string;
   /** Total candidates the ranker considered, before truncation for storage. */
   candidates_total: number;
-  /** Effective ScoringWeights for this retrieval (JSON). */
+  /**
+   * The weights the ACTIVE fusion mode consumed, as JSON.
+   *
+   * Packet H T0.4: this used to be the full linear ScoringWeights regardless of
+   * mode. Production runs additive fusion, which reads none of them, so half the
+   * logged weight mass read as inert when it was simply not that mode's input.
+   * Additive logs only `entityBoostWeight`; linear and disabled log the full set.
+   */
   weights_json: string;
+  /**
+   * Packet H T0.4: the fusion mode that actually ranked these candidates.
+   * Optional because rows written before this column exists have no answer, and
+   * a fabricated default would be worse than a null.
+   */
+  fusion_mode?: string;
   duration_ms: number;
   created_at: IsoTimestamp;
 }
@@ -230,6 +244,17 @@ export interface InjectionEvent {
   injected_token_estimate?: number;
   /** Number of candidates dropped by the budget compiler. */
   budget_dropped: number;
+  /**
+   * Packet H T0.5: the limit the CALLER asked for, which is not the same as the
+   * cap that was applied. Undefined when the caller expressed no limit.
+   */
+  requested_limit?: number;
+  /**
+   * Packet H T0.5: true when fewer memories were served than requested. The MCP
+   * surface served 15 against a requested 100 and said nothing; `budget_dropped`
+   * could not answer this because it counts compiler drops, not shortfall.
+   */
+  truncated: boolean;
   created_at: IsoTimestamp;
 }
 

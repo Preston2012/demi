@@ -1,4 +1,5 @@
 import type { FinalScoredCandidate } from '../retrieval/scorer.js';
+import { isTrustedMemoryReadEligible } from '../repository/read-eligibility.js';
 import { createLogger } from '../config.js';
 import { Provenance } from '../schema/memory.js';
 import { spanSync } from '../telemetry/index.js';
@@ -10,12 +11,24 @@ const log = createLogger('budget');
  *
  * When two memories collapse into the same canonical family
  * (`canonicalFactId`), the one with the higher rank wins. User-confirmed
- * facts beat seeded ones. Quarantined facts are deprioritized but not
- * dropped (they may still be the only available answer).
+ * facts beat seeded ones. Quarantined or rejected facts are refused before
+ * budget allocation, then provenance ranks the remaining eligible facts.
  *
  * Hierarchy (high → low):
- *   USER_CONFIRMED > LLM_EXTRACTED_CONFIDENT > IMPORTED (seeded) >
- *   LLM_EXTRACTED_QUARANTINE
+ *   USER_CONFIRMED > LLM_EXTRACTED_CONFIDENT > IMPORTED (seeded)
+ *
+ * T-166, RULED 2026-09-18: QUARANTINE MEANS NEVER SHOWN, so it has no rank.
+ * LLM_EXTRACTED_QUARANTINE used to sit at 1 here, which is the other policy
+ * this file and queries.ts:314 were written to a year apart: one said a
+ * quarantined row must never reach a read surface, this one said such a row is
+ * deprioritized but not dropped because it may still be the only answer. The
+ * filter at allocation settles it, and the rank entry was the surviving half of
+ * the losing policy. A trust class that still reaches the prompt is a ranking
+ * penalty, which makes the word lie. Deciding fact at the ruling: the live store
+ * held 0 quarantined and 1 rejected, so the deprioritize path protected nothing
+ * and carried the risk of a failed-review claim reaching the model.
+ * Only-available-answer becomes an explicit opt-in flag if it is ever wanted,
+ * never a silent default, and it would be a flag read here, not a rank.
  */
 function provenanceRank(p: string): number {
   switch (p) {
@@ -25,9 +38,11 @@ function provenanceRank(p: string): number {
       return 3;
     case Provenance.IMPORTED:
       return 2;
-    case Provenance.LLM_EXTRACTED_QUARANTINE:
-      return 1;
     default:
+      // LLM_EXTRACTED_QUARANTINE lands here, at 0, with everything else this
+      // function does not know. It cannot reach ranking anyway: allocation
+      // refuses it first and tests/unit/injection-trust-eligibility.test.ts
+      // holds that. Ranking it at all was the deprioritize path.
       return 0;
   }
 }
@@ -153,7 +168,17 @@ export function compileBudget(
   return spanSync(
     'inject.budget',
     () => {
-      const candidates = deduplicateFamilies(inputCandidates);
+      const trustedCandidates: FinalScoredCandidate[] = [];
+      const trustDropped: { id: string; reason: string }[] = [];
+      for (const candidate of inputCandidates) {
+        if (isTrustedMemoryReadEligible(candidate.candidate.record)) {
+          trustedCandidates.push(candidate);
+        } else {
+          trustDropped.push({ id: candidate.id, reason: 'trust: not readable' });
+        }
+      }
+
+      const candidates = deduplicateFamilies(trustedCandidates);
       const tokenBudget = resolveTokenBudget(maxTokens);
 
       // Q6: Guard against zero/negative slots
@@ -161,7 +186,7 @@ export function compileBudget(
         return {
           candidates: [],
           allocation: {},
-          dropped: candidates.map((c) => ({ id: c.id, reason: 'budget: zero slots' })),
+          dropped: [...trustDropped, ...candidates.map((c) => ({ id: c.id, reason: 'budget: zero slots' }))],
           estimatedTokens: tokenBudget > 0 ? 0 : undefined,
         };
       }
@@ -173,7 +198,7 @@ export function compileBudget(
           const cat = categorize(c);
           allocation[cat] = (allocation[cat] ?? 0) + 1;
         }
-        const baseResult = { candidates, allocation, dropped: [] };
+        const baseResult = { candidates, allocation, dropped: [...trustDropped] };
         return applyTokenBudget(baseResult, tokenBudget);
       }
 
@@ -213,9 +238,12 @@ export function compileBudget(
       if (remaining <= 0) {
         // Log what was dropped
         const selectedIds = new Set(selected.map((c) => c.id));
-        const dropped = candidates
-          .filter((c) => !selectedIds.has(c.id))
-          .map((c) => ({ id: c.id, reason: `budget: ${categorize(c)} at max` }));
+        const dropped = [
+          ...trustDropped,
+          ...candidates
+            .filter((c) => !selectedIds.has(c.id))
+            .map((c) => ({ id: c.id, reason: `budget: ${categorize(c)} at max` })),
+        ];
 
         // STR-3: Sort output by score
         selected.sort((a, b) => b.finalScore - a.finalScore);
@@ -238,9 +266,12 @@ export function compileBudget(
         remaining--;
       }
 
-      const dropped = candidates
-        .filter((c) => !selectedIds.has(c.id))
-        .map((c) => ({ id: c.id, reason: `budget: overflow, score ${c.finalScore.toFixed(3)}` }));
+      const dropped = [
+        ...trustDropped,
+        ...candidates
+          .filter((c) => !selectedIds.has(c.id))
+          .map((c) => ({ id: c.id, reason: `budget: overflow, score ${c.finalScore.toFixed(3)}` })),
+      ];
 
       // STR-3: Sort output by score so injection order matches relevance
       selected.sort((a, b) => b.finalScore - a.finalScore);

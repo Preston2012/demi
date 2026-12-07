@@ -14,12 +14,15 @@
  * Every enqueue call is a no-op. Zero overhead.
  */
 
-import Database from 'better-sqlite3-multiple-ciphers';
-import { mkdirSync } from 'node:fs';
+import type Database from 'better-sqlite3-multiple-ciphers';
+import { openCipherDb } from '../db/cipher-open.js';
+import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { TelemetryEvent } from './types.js';
-import { runTelemetryMigrations } from './migrations.js';
+import { clearQueryText, pruneOldEvents, runTelemetryMigrations } from './migrations.js';
+import { contentCaptureArmed } from '../config/content-capture.js';
+import { boundDeep, SINK_BODY_MAX_CHARS } from './bound-text.js';
 
 /** Storage configuration. */
 export interface StorageConfig {
@@ -69,16 +72,22 @@ export class TelemetryStorage {
     } catch {
       // dir exists or no permission; let Database open() report
     }
-    this.db = new Database(this.config.dbPath);
     // W4.5: SQLCipher pragmas BEFORE any other pragma or DDL, matching the
-    // S50 dialect used by the memory repo (`cipher_compatibility = 4` +
-    // `key = "x'...'"`). :memory: telemetry DBs ignore encryption.
-    if (this.config.dbEncryptionKey && this.config.dbPath !== ':memory:') {
-      this.db.pragma(`key = "x'${this.config.dbEncryptionKey}'"`);
-      this.db.pragma('cipher_compatibility = 4');
-    }
+    // memory repo. :memory: telemetry DBs ignore encryption. S102: the dialect
+    // moved into openCipherDb so this file and the repo cannot drift apart,
+    // which is exactly how two wrong diagnoses happened in one afternoon.
+    this.db = openCipherDb(this.config.dbPath, {
+      key: this.config.dbPath === ':memory:' ? undefined : this.config.dbEncryptionKey,
+    });
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
+    // MSP-3 (F-007): a DELETE leaves the row's bytes readable in the freed
+    // page until something overwrites them, so a grep of this file after an
+    // erasure still finds the content. This zeroes freed content as it is
+    // freed. It costs write amplification, which is affordable here: this is a
+    // low-write append-only store, and it is the one holding a second copy of
+    // the tenant's questions and the claim text retrieved for them.
+    this.db.pragma('secure_delete = ON');
     runTelemetryMigrations(this.db);
     this.prepareStatements();
     this.flushTimer = setInterval(() => {
@@ -159,16 +168,16 @@ export class TelemetryStorage {
       retrieval: this.db.prepare(`
         INSERT OR REPLACE INTO retrievals
         (retrieval_id, trace_id, query, query_sha, query_type, user_id, conversation_id,
-         candidates_json, candidates_total, weights_json, duration_ms, created_at)
+         candidates_json, candidates_total, weights_json, fusion_mode, duration_ms, created_at)
         VALUES (@retrieval_id, @trace_id, @query, @query_sha, @query_type, @user_id, @conversation_id,
-                @candidates_json, @candidates_total, @weights_json, @duration_ms, @created_at)
+                @candidates_json, @candidates_total, @weights_json, @fusion_mode, @duration_ms, @created_at)
       `),
       injection: this.db.prepare(`
         INSERT OR REPLACE INTO injections
         (injection_id, trace_id, retrieval_id, injected_ids_json, injected_count,
-         injected_token_estimate, budget_dropped, created_at)
+         injected_token_estimate, budget_dropped, requested_limit, truncated, created_at)
         VALUES (@injection_id, @trace_id, @retrieval_id, @injected_ids_json, @injected_count,
-                @injected_token_estimate, @budget_dropped, @created_at)
+                @injected_token_estimate, @budget_dropped, @requested_limit, @truncated, @created_at)
       `),
     };
   }
@@ -187,7 +196,15 @@ export class TelemetryStorage {
       this.droppedCount++;
       return;
     }
-    this.buffer.push(event);
+    // PR 399 (Opus check H2): every string a caller can steer is bounded where
+    // it is written, so no event grows with what a credential sent. A captured
+    // body is already cut at 16,384 characters by recordBody.
+    const bounded = (
+      event.kind === 'body'
+        ? { kind: event.kind, payload: boundDeep(event.payload, SINK_BODY_MAX_CHARS) }
+        : boundDeep(event)
+    ) as TelemetryEvent;
+    this.buffer.push(bounded);
     // Eager flush when half-full to bound write latency on busy hosts.
     if (this.buffer.length >= this.config.ringBufferSize / 2) {
       // Don't await; fire-and-forget.
@@ -201,6 +218,15 @@ export class TelemetryStorage {
    * is already in flight).
    */
   async flush(): Promise<void> {
+    this.flushSync();
+  }
+
+  /**
+   * The flush body. Synchronous, because better-sqlite3 is: S324's prune
+   * drains the buffer and deletes in the same tick, so a row enqueued before
+   * the prune cannot be written after it.
+   */
+  private flushSync(): void {
     if (this.flushing) return;
     if (!this.db || !this.stmts) return;
     if (this.buffer.length === 0) return;
@@ -218,6 +244,17 @@ export class TelemetryStorage {
             if (!stmt) continue;
             // Normalize boolean to 0/1 for SQLite columns.
             const row = normalizeForSqlite(event.payload as unknown as Record<string, unknown>);
+            // The payload interfaces mark several columns optional (trace_id,
+            // user_id, reason, ip_excerpt and friends), but a named-parameter
+            // INSERT binds every column it declares, so an omitted key throws
+            // "Missing named parameter" and the whole row is dropped. The type
+            // and the binder disagreed, and the binder is the side that has to
+            // give: absence is legal by the contract the callers were written
+            // against. normalizeForSqlite only maps undefined VALUES, it cannot
+            // see a key that is not there.
+            for (const name of declaredParams(stmt)) {
+              if (!(name in row)) row[name] = null;
+            }
             stmt.run(row);
           } catch (err) {
             // Telemetry must never crash the engine, but Phase 2 burned a
@@ -256,6 +293,19 @@ export class TelemetryStorage {
   }
 
   /** Is telemetry actively writing? */
+  /**
+   * B6: a second handle on this store, opened under the same key. The admin
+   * routes, the telemetry CLI and the retention prune read and prune the file
+   * through their own handle; they used to open it with a bare driver and no
+   * key, so on a keyed deployment every read came back as "file is not a
+   * database". The key stays inside this class.
+   */
+  openSecondaryHandle(opts: { readonly: boolean }): Database.Database | null {
+    if (!this.config.enabled || this.config.dbPath === ':memory:') return null;
+    if (opts.readonly && !existsSync(this.config.dbPath)) return null;
+    return openCipherDb(this.config.dbPath, { key: this.config.dbEncryptionKey, readonly: opts.readonly });
+  }
+
   isEnabled(): boolean {
     return this.config.enabled && this.db !== null;
   }
@@ -264,6 +314,180 @@ export class TelemetryStorage {
   getDbPath(): string | null {
     if (!this.config.enabled) return null;
     return this.config.dbPath;
+  }
+
+  /**
+   * S324 (T-036): retention, on this store's own handle.
+   *
+   * The handle matters. This one carries secure_delete = ON, so content
+   * freed by the delete is zeroed as it is freed; the secondary handle the
+   * operator's prune used to open does not. The buffer is flushed first, in
+   * the same tick, so nothing enqueued before the prune lands after it.
+   * pruneOldEvents is the one table list. No VACUUM: this runs on a live
+   * store every day, and freed pages are reused.
+   *
+   * Returns rows removed per table, or null when telemetry is off and there
+   * is no store to prune.
+   */
+  pruneOlderThan(retentionDays: number, now: Date = new Date()): Record<string, number> | null {
+    if (!this.isEnabled() || this.db === null) return null;
+    this.flushSync();
+    return pruneOldEvents(this.db, retentionDays, now);
+  }
+
+  /**
+   * PROD-02: blank the query text the store may no longer hold (see
+   * clearQueryText), on this handle so secure_delete applies. Returns the
+   * rows blanked, or null when telemetry is off.
+   *
+   * When at least one row was blanked the file is rewritten from its live
+   * rows, because blanking the column does not take the words out of the
+   * file. Measured on this store's own handle, secure_delete on: after the
+   * UPDATE and a checkpoint the old text was still in telemetry.db, in page
+   * space a rebalance left behind, and after a VACUUM it stayed there until
+   * the WAL was checkpointed again. So: checkpoint, VACUUM, checkpoint. It
+   * runs only when words were actually removed, which with capture off is the
+   * first sweep after the upgrade and never again.
+   */
+  clearQueryText(now: Date = new Date()): number | null {
+    if (!this.isEnabled() || this.db === null) return null;
+    this.flushSync();
+    const cleared = clearQueryText(this.db, contentCaptureArmed(), now);
+    if (cleared > 0) {
+      try {
+        this.db.pragma('wal_checkpoint(TRUNCATE)');
+        this.db.exec('VACUUM');
+        this.db.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {
+        // A rewrite that cannot run (a reader holding the store, a full disk)
+        // leaves the column blank and the old bytes in unallocated space,
+        // where no query reads them. Best-effort, like the erasure's own.
+      }
+    }
+    return cleared;
+  }
+
+  /**
+   * MSP-3 (F-007): erase one tenant's telemetry.
+   *
+   * This database is a second store that deleteUserCascade never opens, and it
+   * held a queryable copy of the tenant's content that survived every erasure:
+   * retrievals.query was the user's question verbatim (since PROD-02 only when
+   * diagnostics capture is armed), retrievals.candidates_json
+   * carries a claim_excerpt per candidate, and bodies.body_json holds request
+   * and response bodies. A delete that leaves those behind has not deleted the
+   * content, and MSP-3 is a public claim about the content.
+   *
+   * Every table carries trace_id and traces carries user_id, so the tenant's
+   * trace set is the join. The tables that also carry user_id get a direct
+   * predicate as well, which catches rows whose trace row retention already
+   * pruned.
+   *
+   * Buffered events are flushed first: an erasure that runs while the tenant's
+   * last few rows are still in the ring buffer would delete around them and
+   * then write them to disk.
+   *
+   * Returns per-table counts rather than a boolean, because a caller told
+   * "done" cannot tell a complete erasure from one that found nothing.
+   */
+  async deleteUserTelemetry(userId: string): Promise<{ table: string; rows: number }[]> {
+    if (!this.isEnabled() || this.db === null) return [];
+    await this.flush();
+    const db = this.db;
+
+    const TRACE_JOINED = [
+      'spans',
+      'decisions',
+      'conflicts',
+      'refusals',
+      'llm_calls',
+      'cache_events',
+      'deprecation_events',
+      'bodies',
+      'injections',
+      'auth_events',
+      'rate_limit_events',
+      'errors',
+      'retrievals',
+    ] as const;
+    // Tables carrying the tenant directly. Deleted after the trace-joined pass
+    // and before traces itself, so a row whose trace is already gone still goes.
+    const USER_SCOPED = ['auth_events', 'rate_limit_events', 'errors', 'retrievals'] as const;
+
+    const counts: { table: string; rows: number }[] = [];
+    const bump = (table: string, rows: number): void => {
+      if (rows === 0) return;
+      const existing = counts.find((c) => c.table === table);
+      if (existing) existing.rows += rows;
+      else counts.push({ table, rows });
+    };
+
+    const run = (sql: string, params: unknown[]): number => {
+      try {
+        return Number(db.prepare(sql).run(...params).changes ?? 0);
+      } catch (err) {
+        // Same leniency the memory cascade uses: an optional or older table
+        // that is absent must not break the erasure.
+        if (err instanceof Error && err.message.includes('no such table')) return 0;
+        throw err;
+      }
+    };
+
+    const txn = db.transaction(() => {
+      for (const table of TRACE_JOINED) {
+        bump(
+          table,
+          run(`DELETE FROM ${table} WHERE trace_id IN (SELECT trace_id FROM traces WHERE user_id = ?)`, [userId]),
+        );
+      }
+      for (const table of USER_SCOPED) {
+        bump(table, run(`DELETE FROM ${table} WHERE user_id = ?`, [userId]));
+      }
+      bump('traces', run(`DELETE FROM traces WHERE user_id = ?`, [userId]));
+    });
+    txn();
+
+    // secure_delete zeroes pages freed from here on, but it cannot reach pages
+    // freed before it was set, and a WAL still holds the pre-delete image of
+    // every page it touched. VACUUM rewrites the file from the live rows only,
+    // which is what makes the grep in the F-007 test a real check rather than
+    // a check of the row count. Outside the transaction: SQLite refuses it
+    // inside one.
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+      db.exec('VACUUM');
+    } catch {
+      // A vacuum that cannot run leaves the rows deleted and the pages
+      // readable. Best-effort rather than fatal, and countUserTelemetry is
+      // what decides whether the erasure is reportable as complete.
+    }
+
+    return counts;
+  }
+
+  /**
+   * MSP-3 (F-007): count what survived deleteUserTelemetry, for the read-back
+   * the memory cascade already does. Separate from the delete for the same
+   * reason: run() swallows a missing table so an optional one cannot break an
+   * erasure, and that leniency is right for deleting and wrong for proving.
+   */
+  countUserTelemetry(userId: string): number {
+    if (!this.isEnabled() || this.db === null) return 0;
+    const db = this.db;
+    let total = 0;
+    for (const sql of [
+      `SELECT COUNT(*) AS n FROM traces WHERE user_id = ?`,
+      `SELECT COUNT(*) AS n FROM retrievals WHERE user_id = ?`,
+      `SELECT COUNT(*) AS n FROM bodies WHERE trace_id IN (SELECT trace_id FROM traces WHERE user_id = ?)`,
+    ]) {
+      try {
+        total += Number((db.prepare(sql).get(userId) as { n: number } | undefined)?.n ?? 0);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('no such table')) continue;
+        throw err;
+      }
+    }
+    return total;
   }
 
   /** Final flush + close. Idempotent. */
@@ -290,6 +514,22 @@ export class TelemetryStorage {
  * - undefined → null (better-sqlite3 expects null for NULL columns)
  * - Tags object → JSON string
  */
+/**
+ * The named parameters a prepared statement declares, cached per statement.
+ *
+ * Derived from the statement's own SQL rather than from a hand-kept list, so a
+ * column added to an INSERT is covered the moment it is added and cannot drift
+ * out of sync with a duplicate list somewhere else.
+ */
+const PARAM_CACHE = new WeakMap<object, string[]>();
+function declaredParams(stmt: { source: string }): string[] {
+  const hit = PARAM_CACHE.get(stmt);
+  if (hit) return hit;
+  const names = [...new Set([...stmt.source.matchAll(/@([A-Za-z_][A-Za-z0-9_]*)/g)].map((m) => m[1]!))];
+  PARAM_CACHE.set(stmt, names);
+  return names;
+}
+
 function normalizeForSqlite(payload: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {

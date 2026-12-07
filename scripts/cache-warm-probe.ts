@@ -123,7 +123,11 @@ function probe(bench: string): ProbeResult {
   // actually USES at least one of those surfaces. If a bench only uses the
   // embedding cache (deterministic-judge, no extraction), then embedding
   // alone determines warm/cold.
-  const allRelevantSurfaces: Array<'judge' | 'extraction' | 'embedding'> = ['embedding'];
+  // S95: 'episodes' was pushed into an array typed for three surfaces. The
+  // runtime was always right (WARM_THRESHOLDS, surfaceWarm and the result shape
+  // all carry episodes); the annotation was the only thing wrong, and nothing
+  // type checked scripts/ to say so.
+  const allRelevantSurfaces: Array<'judge' | 'extraction' | 'embedding' | 'episodes'> = ['embedding'];
   if (judgeRelevant) allRelevantSurfaces.push('judge');
   if (extRelevant) allRelevantSurfaces.push('extraction');
   if (epRelevant) allRelevantSurfaces.push('episodes');

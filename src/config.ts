@@ -1,7 +1,11 @@
+import { CLIENT_TOKEN_ROLES } from './core/caller.js';
 import { z } from 'zod';
 import { config as loadDotenv } from 'dotenv';
 import { onByDefault, parseStrictBool, legacyCoerceBool } from './config/flag-defaults.js';
 import pino from 'pino';
+import { boundDeep, boundText } from './telemetry/bound-text.js';
+import { contentCaptureArmed, contentHash } from './config/content-capture.js';
+import { parseSnapshotRetention } from './repository/audit-snapshot-retention.js';
 
 loadDotenv();
 
@@ -38,11 +42,25 @@ export const ConfigSchema = z.object({
   // Deployment surface: optional per-client token registry. Each token maps to a
   // userId; a request authenticated with a client token is scoped to that userId.
   // Empty = single shared key only (every caller is 'system'), unchanged.
+  // F29: every entry names a role (src/core/caller.ts). There is no default:
+  // `tenant` would grant review by omission, and `agent` would silently turn a
+  // live tenant's writes into proposals, so an unlabelled entry stops the boot.
+  // The message names the entry's position, never a token.
   clientTokens: z
     .array(
       z.object({
         token: z.string().min(16, 'client token must be at least 16 characters'),
-        userId: z.string().regex(/^[a-zA-Z0-9._:@-]+$/, 'client userId must match /^[a-zA-Z0-9._:@-]+$/'),
+        userId: z
+          .string()
+          .regex(/^[a-zA-Z0-9._:@-]+$/, 'client userId must match /^[a-zA-Z0-9._:@-]+$/')
+          .refine((u) => u !== 'system', 'client userId must not be "system": that partition is the operator\'s'),
+        role: z.enum(CLIENT_TOKEN_ROLES, {
+          error: 'client token role is required: one of "tenant", "agent", "reviewer"',
+        }),
+        name: z
+          .string()
+          .regex(/^[a-zA-Z0-9._-]{1,40}$/, 'client token name must match /^[a-zA-Z0-9._-]{1,40}$/')
+          .optional(),
       }),
     )
     .default([]),
@@ -76,13 +94,28 @@ export const ConfigSchema = z.object({
   candidateOverfetchMultiplier: z.coerce.number().min(1).max(10).default(3),
 
   // Trust branching
+  /**
+   * Packet H tier 1: the write-dedup gate.
+   *
+   * Was a module-private const in src/write/dedup.ts with no env path at all,
+   * and the sole production caller passed `undefined` so the default always
+   * won. It has to be configurable because the value is about to be
+   * RE-DERIVED: it was written as a cosine and compared against `1 - L2`, so
+   * 0.95 behaved as a cosine gate of 0.99875 and caught nothing but identical
+   * text. Now that the comparison is a true cosine, 0.95 means 0.95 -- which is
+   * a real change in what the gate catches, and the number it should be is a
+   * measurement on the real store, not a guess in this file.
+   */
+  // S92: derived from the store, see DEFAULT_SIMILARITY_THRESHOLD in
+  // src/write/dedup.ts for the measurement and the reason it is not 0.95.
+  dedupSimilarityThreshold: z.coerce.number().min(0).max(1).default(0.97),
   confidenceThreshold: z.coerce.number().min(0).max(1).default(0.7),
   spotCheckRate: z.coerce.number().min(0).max(1).default(0.1),
   consensusThreshold: z.coerce.number().min(0).max(1).default(0.5),
 
   // Wedge 1.5 (S72): telemetry + security
   // S75 (brain #2596): telemetry default flipped to true. Doctrine: ALWAYS ON.
-  // Storage growth handled by /opt/demiurge-telemetry-archive daily cron.
+  // Storage growth is handled by the operator's daily archive job.
   // Wedge 4 calibrated adjudicator needs labeled run data; LME-bisect-style
   // diagnostics need historical span data. Default OFF was costing us
   // diagnostic capability. Set TELEMETRY_ENABLED=false explicitly only when
@@ -116,11 +149,69 @@ export const ConfigSchema = z.object({
 
   // Audit
   auditSnapshotIntervalHours: z.coerce.number().int().min(1).default(24),
+  // S324: how many snapshots a directory keeps, applied by the writer after
+  // each snapshot it writes (src/repository/audit-snapshot-retention.ts).
+  // Unset means hourly=48,daily=30,weekly=26,monthly=12; anything that does
+  // not parse strictly stops the engine and the cron here.
+  auditSnapshotRetention: z
+    .string()
+    .optional()
+    .transform((raw, ctx) => {
+      try {
+        return parseSnapshotRetention(raw);
+      } catch (err) {
+        ctx.issues.push({ code: 'custom', message: (err as Error).message, input: raw });
+        return z.NEVER;
+      }
+    }),
   snapshotKey: z.string().min(32).optional(),
   backupPath: z.string().default('./backups'),
 
   // Thompson shadow
   thompsonShadowEnabled: strictBool(true),
+
+  /**
+   * S291 / F-007 erasure reach.
+   *
+   * erasureLedgerRetentionDays: how long the hashed record that an account was
+   * erased is kept, so a restore from an older bundle can re-apply it. An
+   * erasure record that lives forever is a permanent record about somebody who
+   * asked for none, so it is bounded; the water marks in the ledger outlive
+   * the entries and catch a restore from before a pruned one.
+   *
+   * erasureVacuumEnabled: checkpoint the WAL and VACUUM the memory store after
+   * an account erasure, so the deleted rows' bytes stop being readable in the
+   * freed pages. OFF by default and deliberately so: VACUUM takes an exclusive
+   * lock for as long as it takes to rewrite the whole database, and choosing
+   * that for one tenant chooses it for every other tenant at the same time.
+   * The telemetry store carries this unconditionally because it is small; the
+   * memory store is not.
+   *
+   * exhaustRetentionDays: how long the bench exhaust files under backupPath
+   * (thompson-shadow, adjudication telemetry) are kept before the sweep
+   * removes them.
+   */
+  erasureLedgerRetentionDays: z.coerce.number().int().min(1).max(3650).default(90),
+  erasureVacuumEnabled: strictBool(false),
+  exhaustRetentionDays: z.coerce.number().int().min(1).max(365).default(7),
+  /**
+   * S96: whether GET /metrics needs authentication. DEFAULT TRUE, fail closed.
+   *
+   * This means the global onRequest hook, so the API key or a client token, NOT
+   * admin scope. Admin-scoping the route is impossible while the hook in front
+   * of it rejects the admin token, and attempting it makes /metrics unreachable
+   * rather than tighter.
+   *
+   * It used to be a raw `process.env.PROMETHEUS_REQUIRE_AUTH === 'true'` read
+   * inside admin-routes, defaulting to public, and the header comment there
+   * said /metrics was public by default to match scrape conventions. It was
+   * never public: the global onRequest auth hook answered 401 before the route
+   * ran, so the ungated branch was unreachable and the flag did nothing in
+   * either position. Live check on prod returned 401 for /metrics, /health and
+   * / alike. Now the flag is real in both directions and the default matches
+   * what the deployment has always actually done, so no host changes behaviour.
+   */
+  prometheusRequireAuth: strictBool(true),
 
   // Logging
   logLevel: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
@@ -203,6 +294,7 @@ function envToConfig(): Record<string, unknown> {
     contradictionPenaltyMax: env.CONTRADICTION_PENALTY_MAX,
     freshnessHalfLifeDays: env.FRESHNESS_HALF_LIFE_DAYS,
     candidateOverfetchMultiplier: env.CANDIDATE_OVERFETCH_MULTIPLIER,
+    dedupSimilarityThreshold: env.DEDUP_SIMILARITY_THRESHOLD,
     confidenceThreshold: env.CONFIDENCE_THRESHOLD,
     spotCheckRate: env.SPOT_CHECK_RATE,
     consensusThreshold: env.CONSENSUS_THRESHOLD,
@@ -219,9 +311,14 @@ function envToConfig(): Record<string, unknown> {
     deepseekApiKey: env.DEEPSEEK_API_KEY,
     inactivityLockDays: env.INACTIVITY_LOCK_DAYS,
     auditSnapshotIntervalHours: env.AUDIT_SNAPSHOT_INTERVAL_HOURS,
+    auditSnapshotRetention: env.AUDIT_SNAPSHOT_RETENTION,
     snapshotKey: env.SNAPSHOT_KEY,
     backupPath: env.BACKUP_PATH,
     thompsonShadowEnabled: env.THOMPSON_SHADOW_ENABLED,
+    erasureLedgerRetentionDays: env.ERASURE_LEDGER_RETENTION_DAYS,
+    erasureVacuumEnabled: env.ERASURE_VACUUM_ENABLED,
+    exhaustRetentionDays: env.EXHAUST_RETENTION_DAYS,
+    prometheusRequireAuth: env.PROMETHEUS_REQUIRE_AUTH,
     logLevel: env.LOG_LEVEL,
     hybridFusionMode: env.HYBRID_FUSION_MODE,
     entityBoostEnabled: env.ENTITY_BOOST_ENABLED,
@@ -252,8 +349,13 @@ const AUDIT_BOOL_FIELDS: ReadonlyArray<{ env: string; field: string; default: bo
   { env: 'WAL_MODE', field: 'walMode', default: true },
   { env: 'TELEMETRY_ENABLED', field: 'telemetryEnabled', default: true },
   { env: 'TELEMETRY_BODY_CAPTURE', field: 'telemetryBodyCapture', default: false },
-  { env: 'TELEMETRY_FULL', field: 'telemetryFull', default: false },
+  // S108: recording defaults ON. Neither host set a single recording
+  // switch, so every one ran on its code default, and the ones that
+  // defaulted off had never recorded anything at all.
+  { env: 'TELEMETRY_FULL', field: 'telemetryFull', default: true },
   { env: 'THOMPSON_SHADOW_ENABLED', field: 'thompsonShadowEnabled', default: true },
+  { env: 'ERASURE_VACUUM_ENABLED', field: 'erasureVacuumEnabled', default: false },
+  { env: 'PROMETHEUS_REQUIRE_AUTH', field: 'prometheusRequireAuth', default: true },
   { env: 'BI_TEMPORAL_INTENT_AWARE', field: 'biTemporalIntentAware', default: true },
   { env: 'PERSONA_BOOST_ENABLED', field: 'personaBoostEnabled', default: false },
   { env: 'VAULT_ENABLED', field: 'vaultEnabled', default: false },
@@ -314,8 +416,43 @@ export function loadConfig(): Config {
     process.exit(1);
   }
 
+  const registry = clientTokenRegistryProblems(result.data);
+  if (registry.length > 0) {
+    console.error(`[FATAL] Invalid configuration:\n${registry.map((p) => `  ${p}`).join('\n')}`);
+    process.exit(1);
+  }
+
   _config = result.data;
   return _config;
+}
+
+/**
+ * F29: what is wrong with the client token registry as a whole. Positions and
+ * userIds only, never a token.
+ *
+ * resolvePrincipal takes the first match, so a client token equal to the API
+ * key or the admin token resolves as the operator, and of two entries with one
+ * token only the first ever resolves. Either is a registry that does not mean
+ * what it says, which is worse in a registry that now decides roles.
+ */
+export function clientTokenRegistryProblems(cfg: {
+  apiKey: string;
+  adminToken?: string;
+  clientTokens: { token: string; userId: string }[];
+}): string[] {
+  const problems: string[] = [];
+  const seen = new Map<string, number>();
+  cfg.clientTokens.forEach((entry, index) => {
+    const where = `clientTokens.${index} (userId ${entry.userId})`;
+    if (entry.token === cfg.apiKey) problems.push(`${where}: the token equals DEMIURGE_API_KEY`);
+    if (cfg.adminToken && entry.token === cfg.adminToken) {
+      problems.push(`${where}: the token equals DEMIURGE_ADMIN_TOKEN`);
+    }
+    const first = seen.get(entry.token);
+    if (first !== undefined) problems.push(`${where}: the token is also entry ${first}`);
+    else seen.set(entry.token, index);
+  });
+  return problems;
 }
 
 export function getConfig(): Config {
@@ -388,13 +525,55 @@ export function parseEvaluators(
   return entries;
 }
 
+/**
+ * B6 / A4e: field names that carry what a user wrote, or what a model wrote
+ * about it. The logger censors them to a hash wherever they appear at the top
+ * level or one level down, so a call site that forgets the hash helpers in
+ * src/config/content-capture.ts still writes no claim text to a stream no
+ * erasure reaches. `subject` and `reason` are deliberately not here: both
+ * names also carry codes and labels, so the call sites that put free text in
+ * them are fixed instead.
+ */
+const CONTENT_LOG_FIELDS = [
+  'claim',
+  'rawClaim',
+  'content',
+  'details',
+  'title',
+  'summary',
+  'entityNames',
+  'responseSnippet',
+];
+const CONTENT_LOG_FIELD_SET = new Set(CONTENT_LOG_FIELDS);
+
+/** Key names that hold credentials, at the top level and one level down. */
+const SECRET_LOG_FIELDS = ['apiKey', 'api_key', 'password', 'secret', 'token'];
+
 export function createLogger(name: string) {
   const level = _config?.logLevel ?? 'info';
   return pino(
     {
       name,
       level,
+      // PR 399 (Opus check H2): the process log is a sink for caller text too
+      // (a tool name, an id, an error message). Strings are cut where they are
+      // written, so a log line does not grow with what a credential sent.
+      hooks: {
+        logMethod(args, method) {
+          const bounded = args.map((arg: unknown) =>
+            typeof arg === 'string' ? boundText(arg) : arg !== null && typeof arg === 'object' ? boundDeep(arg) : arg,
+          );
+          return method.apply(this, bounded as unknown as Parameters<typeof method>);
+        },
+      },
+      serializers: {
+        err: (value: unknown) => boundDeep(value instanceof Error ? pino.stdSerializers.err(value) : value),
+        error: (value: unknown) => boundDeep(value instanceof Error ? pino.stdSerializers.err(value) : value),
+      },
       // Wedge 1.5 Phase 1: redact known-secret paths before serialization.
+      // B6: and censor content-bearing fields to a hash. Before B6 the list
+      // named secrets only, and only one level down for these five names, so
+      // a top-level `apiKey` reached the stream as written.
       redact: {
         paths: [
           'req.headers.authorization',
@@ -407,16 +586,20 @@ export function createLogger(name: string) {
           'env.*_TOKEN',
           'env.*_SECRET',
           'env.*_PASSWORD',
-          '*.apiKey',
-          '*.api_key',
-          '*.password',
-          '*.secret',
-          '*.token',
+          ...SECRET_LOG_FIELDS,
+          ...SECRET_LOG_FIELDS.map((f) => `*.${f}`),
           'authorization',
           'auth_token',
           'bearer',
+          ...CONTENT_LOG_FIELDS,
+          ...CONTENT_LOG_FIELDS.map((f) => `*.${f}`),
         ],
-        censor: '[REDACTED]',
+        censor: (value: unknown, path: string[]) => {
+          const field = path[path.length - 1] ?? '';
+          if (!CONTENT_LOG_FIELD_SET.has(field)) return '[REDACTED]';
+          if (contentCaptureArmed()) return value;
+          return `hash:${contentHash(typeof value === 'string' ? value : (JSON.stringify(value) ?? ''))}`;
+        },
       },
       transport:
         process.env.NODE_ENV === 'development' ? { target: 'pino-pretty', options: { colorize: true } } : undefined,

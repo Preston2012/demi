@@ -532,7 +532,7 @@
           "session_idx": 5,
           "fact_idx": 0,
           "theme": "food",
-          "claim": "Picked up massaman curry on the way home — that was brunch.",
+          "claim": "Picked up massaman curry on the way home - that was brunch.",
           "distinctive": [
             "massaman curry",
             "brunch"
@@ -1477,7 +1477,7 @@
           "session_idx": 15,
           "fact_idx": 0,
           "theme": "food",
-          "claim": "Picked up fish and chips on the way home — that was brunch.",
+          "claim": "Picked up fish and chips on the way home - that was brunch.",
           "distinctive": [
             "fish and chips",
             "brunch"
@@ -1489,7 +1489,7 @@
           "session_idx": 15,
           "fact_idx": 1,
           "theme": "food",
-          "claim": "Picked up gnocchi on the way home — that was late-night snack.",
+          "claim": "Picked up gnocchi on the way home - that was late-night snack.",
           "distinctive": [
             "gnocchi",
             "late-night snack"
@@ -1513,7 +1513,7 @@
           "session_idx": 15,
           "fact_idx": 3,
           "theme": "food",
-          "claim": "Picked up kibbeh on the way home — that was late-night snack.",
+          "claim": "Picked up kibbeh on the way home - that was late-night snack.",
           "distinctive": [
             "kibbeh",
             "late-night snack"
@@ -1549,7 +1549,7 @@
           "session_idx": 15,
           "fact_idx": 6,
           "theme": "food",
-          "claim": "Picked up bobotie on the way home — that was late-night snack.",
+          "claim": "Picked up bobotie on the way home - that was late-night snack.",
           "distinctive": [
             "bobotie",
             "late-night snack"
@@ -2483,7 +2483,7 @@
           "session_idx": 25,
           "fact_idx": 0,
           "theme": "food",
-          "claim": "Picked up doro wat on the way home — that was brunch.",
+          "claim": "Picked up doro wat on the way home - that was brunch.",
           "distinctive": [
             "doro wat",
             "brunch"
@@ -3644,7 +3644,7 @@
           "session_idx": 35,
           "fact_idx": 1,
           "theme": "food",
-          "claim": "Picked up tagine on the way home — that was breakfast.",
+          "claim": "Picked up tagine on the way home - that was breakfast.",
           "distinctive": [
             "tagine",
             "breakfast"
@@ -3680,7 +3680,7 @@
           "session_idx": 35,
           "fact_idx": 4,
           "theme": "food",
-          "claim": "Picked up rendang on the way home — that was lunch.",
+          "claim": "Picked up rendang on the way home - that was lunch.",
           "distinctive": [
             "rendang",
             "lunch"
@@ -4517,7 +4517,7 @@
           "session_idx": 45,
           "fact_idx": 1,
           "theme": "food",
-          "claim": "Picked up lasagna on the way home — that was dinner.",
+          "claim": "Picked up lasagna on the way home - that was dinner.",
           "distinctive": [
             "lasagna",
             "dinner"
@@ -4541,7 +4541,7 @@
           "session_idx": 45,
           "fact_idx": 3,
           "theme": "food",
-          "claim": "Picked up feijoada on the way home — that was dinner.",
+          "claim": "Picked up feijoada on the way home - that was dinner.",
           "distinctive": [
             "feijoada",
             "dinner"
@@ -4553,7 +4553,7 @@
           "session_idx": 45,
           "fact_idx": 4,
           "theme": "food",
-          "claim": "Picked up risotto milanese on the way home — that was lunch.",
+          "claim": "Picked up risotto milanese on the way home - that was lunch.",
           "distinctive": [
             "risotto milanese",
             "lunch"
@@ -4565,7 +4565,7 @@
           "session_idx": 45,
           "fact_idx": 5,
           "theme": "food",
-          "claim": "Picked up gnocchi on the way home — that was brunch.",
+          "claim": "Picked up gnocchi on the way home - that was brunch.",
           "distinctive": [
             "gnocchi",
             "brunch"

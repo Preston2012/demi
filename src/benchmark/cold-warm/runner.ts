@@ -17,7 +17,7 @@
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileSync, mkdirSync } from 'node:fs';
-import { v4 as uuid } from 'uuid';
+import { randomUUID as uuid } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -36,6 +36,7 @@ import {
   StorageTier,
   InterferenceStatus,
 } from '../../schema/memory.js';
+import { BENCH_PRINCIPAL } from '../principal.js';
 
 /**
  * Bench 5 inserts hand-built MemoryRecords via repo.insert (mirrors Bench 1).
@@ -215,7 +216,6 @@ async function runScenario(
   const cfg = { ...config, dbPath: ':memory:' } as any;
   const repo = new SqliteMemoryRepository(cfg);
   await repo.initialize();
-  await repo.setMetadata('last_activity', new Date().toISOString());
   const dispatch = createCoreDispatch(repo, cfg);
 
   // Insert facts in chronological order with explicit provenance. Seed first,
@@ -240,7 +240,7 @@ async function runScenario(
   for (const q of scenario.questions) {
     const totalStart = performance.now();
     const retrievalStart = performance.now();
-    const searchResult = await dispatch.search(q.question, 25);
+    const searchResult = await dispatch.search(q.question, 25, undefined, BENCH_PRINCIPAL);
     const retrievalMs = performance.now() - retrievalStart;
 
     const prompt = `${ANSWER_PROMPT}\n\nContext:\n${searchResult.contextText}`;

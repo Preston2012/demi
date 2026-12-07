@@ -21,6 +21,6 @@
     "exactOptionalPropertyTypes": false,
     "isolatedModules": true
   },
-  "include": ["src/**/*.ts"],
+  "include": ["src/**/*.ts", "src/repository/sqlite/tenant-scope-debt.json"],
   "exclude": ["node_modules", "dist", "tests"]
 }

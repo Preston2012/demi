@@ -28,13 +28,50 @@ export interface FactFacet {
 
 // --- Fact kind classification ---
 
+// ONE source for the location sense of "from". The bare word has none:
+// "recovered from surgery" and "a call from work" name no place. Two separate
+// copies of the bare pattern lived here, one in the identity arm below and one
+// in extractSlotKey, and identity sits at index 1 while event sits at index 4
+// with first match winning, so "recovered from surgery" was classified identity
+// and given slot_key location. Both readers now share this string, because the
+// defect was not the pattern being wrong once. It was the same wrong pattern
+// being maintained in two places.
+const FROM_LOCATION = String.raw`(?:is|are|am|was|were|m|s|re|originally|hails)\s+from`;
+
 const KIND_PATTERNS: [RegExp, string][] = [
   [
     /\b(married|divorced|dating|engaged|sibling|parent|child|friend|partner|spouse|boyfriend|girlfriend|husband|wife|mother|father|sister|brother|son|daughter|roommate|colleague|boss|mentor)\b/i,
     'relationship',
   ],
+  // FIXED HERE, and the reason it survived this long is worth keeping.
+  //
+  // The bare `from` alternative below was unanchored to any location sense, so
+  // ANY claim containing the word "from" classified as 'identity'. This table
+  // is ordered and first match wins, and 'identity' is index 1 while 'event' is
+  // index 4, so "recovered from surgery" never reached the 'event' arm: it
+  // landed on 'identity', then mapToSlotGroup gave slot_group 'identity', then
+  // extractSlotKey's own bare `from` gave slot_key 'location'. One token
+  // corrupted all three fields, and the same wrong token lived in two places.
+  //
+  // It was left in place because nothing consumes the three fields.
+  // src/write/episodes.ts loads fact_facets and copies all three onto episodes
+  // rows, but no code path in src/ branches on any of them, so no behavior
+  // depended on it. That reasoning holds for the behavior and never held for
+  // the DATA: populateFacets and EPISODES_ENABLED are both default-ON, so wrong
+  // values were being persisted the whole time, and a defect that only writes
+  // is still writing.
+  //
+  // Both readers now build from FROM_LOCATION above, so neither can be fixed
+  // while the other stays wrong. Rows written before this still carry the wrong
+  // values and want a backfill, which is a data change and not a code one.
+  // [thread: S89 facets bare from pattern]
   [
-    /\b(born|age|name is|goes by|identifies as|nationality|ethnicity|gender|pronouns|lives in|moved to|from|grew up|raised in|hometown|citizen)\b/i,
+    new RegExp(
+      String.raw`\b(born|age|name is|goes by|identifies as|nationality|ethnicity|gender|pronouns|lives in|moved to|grew up|raised in|hometown|citizen|` +
+        FROM_LOCATION +
+        String.raw`)\b`,
+      'i',
+    ),
     'identity',
   ],
   [
@@ -171,12 +208,43 @@ function mapToSlotGroup(factKind: string): string {
   return SLOT_GROUP_MAP[factKind] || 'unresolved';
 }
 
+/**
+ * DO NOT REUSE THIS AS A GROUPING KEY. See src/plan/slot-vocabulary.ts.
+ *
+ * This `slot_key` is a facet slot WITHIN a fact kind: one of 'name', 'age',
+ * 'location', 'employment', 'education', 'bio', 'general', 'connection', a bare
+ * relationship word, or null. It has no entity half, so it cannot express "these
+ * two memories are about the same entity filling the same slot", which is the
+ * relation conflict detection needs. Packet D's `assertion_triples.slot_key` is a
+ * different thing with the same name: `canonical_key + '::' + canonical_slot`.
+ * The two tables are never joined and the column is always table-qualified.
+ *
+ * The measurements below are recorded so a future session does not spend another
+ * session rediscovering them (S89, dogfood store):
+ *   - `subject`, the field buildConflictTagMap groups on today: 2,652 distinct
+ *     subjects over 4,747 memories, 2,482 appearing exactly once, so 52.3 pct of
+ *     the store sits in a group of one and is never compared to anything.
+ *   - Free LLM extraction does not converge: 417 triples produced 328 distinct
+ *     predicates, only 35 reused, and the reused ones are useless as slots
+ *     ('status' 17, 'contains' 10, 'percentage' 7, 'type' 6).
+ *   - decomposeClaim's grammar matches almost nothing on real prose: 37 of 4,776
+ *     triples carry a non-null predicate, which is 0.8 pct.
+ * Supersession has never fired on the real store: `supersedes` populated on 0
+ * memories, `conflicts_with` 0, `invalid_at` 0.
+ *
+ * Widening the regexes below will not fix any of that, because a facet slot with
+ * no entity half is the wrong shape for the problem, not an undertuned version of
+ * the right shape.
+ */
 function extractSlotKey(claim: string, factKind: string): string | null {
   // Extract a short key from the claim based on kind
   if (factKind === 'identity') {
     if (/\bname\b/i.test(claim)) return 'name';
     if (/\bage\b|\bborn\b/i.test(claim)) return 'age';
-    if (/\blives?\s+in\b|\bmoved?\s+to\b|\bfrom\b/i.test(claim)) return 'location';
+    // Reads the SAME source as the identity arm above. Each previously carried
+    // its own bare from, which is how one fix could leave the other wrong.
+    if (new RegExp(String.raw`\blives?\s+in\b|\bmoved?\s+to\b|\b` + FROM_LOCATION + String.raw`\b`, 'i').test(claim))
+      return 'location';
     if (/\bnationality\b|\bcitizen\b/i.test(claim)) return 'nationality';
     return 'bio';
   }
@@ -255,7 +323,7 @@ export function insertFacet(db: Database.Database, facet: FactFacet): void {
 
 /**
  * Packet A: denormalize facet subjects into entity_index for O(1) entity-boost lookups.
- * userId defaults to 'system' (no user-scoping in current write pipeline).
+ * userId scopes rows to the memory owner (S86); 'system' is only a legacy fallback.
  */
 function populateEntityIndex(db: Database.Database, factId: string, facet: FactFacet, userId: string = 'system'): void {
   const now = new Date().toISOString();
@@ -265,6 +333,17 @@ function populateEntityIndex(db: Database.Database, factId: string, facet: FactF
   const primary = facet.primary_subject?.trim().toLowerCase();
   if (primary) {
     insert.run(primary, factId, 1, userId, now);
+    // S86: also index the bare name segment before ':' so a query entity
+    // ("melanie") can exact-match a composite primary ("melanie:activities").
+    // Without this, memories ABOUT an entity never receive the entity boost
+    // while memories merely MENTIONING it do (inversion, brain #4116).
+    const colonAt = primary.indexOf(':');
+    if (colonAt > 0) {
+      const segment = primary.slice(0, colonAt).trim();
+      if (segment && segment !== primary) {
+        insert.run(segment, factId, 1, userId, now);
+      }
+    }
   }
   try {
     const mentioned: unknown = JSON.parse(facet.mentioned_subjects || '[]');
@@ -289,7 +368,7 @@ export function populateFacets(db: Database.Database, record: MemoryRecord): voi
   try {
     const facet = buildFacet(record);
     insertFacet(db, facet);
-    populateEntityIndex(db, record.id, facet);
+    populateEntityIndex(db, record.id, facet, record.userId ?? 'system');
     log.debug({ factId: record.id, kind: facet.fact_kind, topic: facet.topic_key }, 'Facet populated');
   } catch (err) {
     // Non-critical: facet failure should never block writes

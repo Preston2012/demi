@@ -1,3 +1,4 @@
+import { ValidationError } from '../errors.js';
 import type { IMemoryRepository } from '../repository/interface.js';
 import type { ScoredCandidate } from '../schema/memory.js';
 
@@ -35,16 +36,25 @@ export function sanitizeFTSQuery(raw: string): string | null {
 /**
  * Generate lexical candidates for a query.
  * Returns scored candidates with lexicalScore set, vectorScore = 0.
+ *
+ * AF-C09b, S323: the principal is the caller's to give. It used to default to
+ * 'system', so a caller that named no tenant was served the system partition
+ * instead of being refused. It is required now, and a call that still arrives
+ * without one, through `any` where the compiler cannot see the omission, is
+ * refused here rather than answered.
  */
 export async function searchLexical(
   repo: IMemoryRepository,
   query: string,
   limit: number,
-  userId: string = 'system',
+  userId: string,
   nowIso?: string,
+  includeInvalidated = false,
 ): Promise<ScoredCandidate[]> {
+  if (!userId) throw new ValidationError('lexical search tenant principal required', 'userId');
+
   const ftsQuery = sanitizeFTSQuery(query);
   if (!ftsQuery) return [];
 
-  return repo.searchFTS(ftsQuery, limit, userId, nowIso);
+  return repo.searchFTS(ftsQuery, limit, userId, nowIso, includeInvalidated);
 }

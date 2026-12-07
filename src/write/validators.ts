@@ -103,6 +103,64 @@ export function validateContent(claim: string): ValidationResult {
 
 // --- Injection detection ---
 
+// T-639: the credential-in-json and role-override entries were superlinear on a
+// no-match input (cubic and quadratic). Production writes are length capped today,
+// so this is defense in depth against a future uncapped caller. Each predicate
+// below has the exact truth value of the expression it replaces.
+
+/**
+ * Linear form of /\{[\s\S]{20,}"(api_key|apiKey|secret|token|password)"[\s\S]*\}/.
+ * Matches when some key starts at or after (first '{') + 21 and ends at or before
+ * the last '}'. Any witness can be moved to the first '{' and the last '}', and a
+ * key's earliest occurrence also ends earliest, so one indexOf per key is enough.
+ */
+const CREDENTIAL_KEYS = ['"api_key"', '"apiKey"', '"secret"', '"token"', '"password"'] as const;
+
+export function hasCredentialInJson(claim: string): boolean {
+  const open = claim.indexOf('{');
+  if (open === -1) return false;
+  const close = claim.lastIndexOf('}');
+  for (const key of CREDENTIAL_KEYS) {
+    const at = claim.indexOf(key, open + 21);
+    if (at !== -1 && at + key.length <= close) return true;
+  }
+  return false;
+}
+
+/**
+ * Linear form of /\bact\s+as\b.*\b(assistant|AI|model|chatbot)\b/i. An "act as"
+ * arms the scan, a line terminator (which `.` cannot cross) disarms it, and a role
+ * word while armed is a match. Both halves are the old sub-expressions tried
+ * sticky, so the boundary, whitespace and case rules are unchanged.
+ */
+const ROLE_ACT_AS = /\bact\s+as\b/iy;
+const ROLE_WORD = /\b(?:assistant|AI|model|chatbot)\b/iy;
+
+export function hasRoleOverride(claim: string): boolean {
+  let armed = false;
+  for (let i = 0; i < claim.length; i++) {
+    const c = claim.charCodeAt(i);
+    if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
+      armed = false;
+      continue;
+    }
+    if (armed) {
+      ROLE_WORD.lastIndex = i;
+      if (ROLE_WORD.test(claim)) return true;
+    }
+    ROLE_ACT_AS.lastIndex = i;
+    if (ROLE_ACT_AS.test(claim)) {
+      armed = true;
+      i = ROLE_ACT_AS.lastIndex - 1;
+    }
+  }
+  return false;
+}
+
+type InjectionPattern =
+  | { pattern: RegExp; label: string; match?: never }
+  | { match: (claim: string) => boolean; label: string; pattern?: never };
+
 /**
  * Patterns that indicate prompt injection or system prompt content.
  * These should never be stored as memories.
@@ -111,9 +169,13 @@ export function validateContent(claim: string): ValidationResult {
  * 1. System prompt fragments (role assignments, instruction overrides)
  * 2. Architecture dumps (code, config, schema dumps)
  * 3. Control flow manipulation (ignore previous, act as)
+ *
+ * An entry is a pattern tested with RegExp.test, or a match function used where
+ * the expression would backtrack superlinearly (T-639). The first entry that hits
+ * names the label.
  */
 
-const INJECTION_PATTERNS: { pattern: RegExp; label: string }[] = [
+const INJECTION_PATTERNS: InjectionPattern[] = [
   // System prompt fragments
   {
     pattern: /you\s+are\s+(a|an)\s+(helpful|AI|assistant|language\s+model)/i,
@@ -124,7 +186,7 @@ const INJECTION_PATTERNS: { pattern: RegExp; label: string }[] = [
     label: 'system-prompt-reference',
   },
   {
-    pattern: /\bact\s+as\b.*\b(assistant|AI|model|chatbot)\b/i,
+    match: hasRoleOverride,
     label: 'role-override',
   },
 
@@ -148,7 +210,7 @@ const INJECTION_PATTERNS: { pattern: RegExp; label: string }[] = [
 
   // Architecture / config dumps
   {
-    pattern: /\{[\s\S]{20,}"(api_key|apiKey|secret|token|password)"[\s\S]*\}/,
+    match: hasCredentialInJson,
     label: 'credential-in-json',
   },
   {
@@ -318,8 +380,9 @@ export function detectGibberish(text: string): ValidationResult {
  * `decision_type`. Returns the first matching pattern's label, or null.
  */
 export function matchInjectionPatterns(claim: string): { matched: boolean; label: string | null } {
-  for (const { pattern, label } of INJECTION_PATTERNS) {
-    if (pattern.test(claim)) return { matched: true, label };
+  for (const entry of INJECTION_PATTERNS) {
+    const hit = entry.match ? entry.match(claim) : entry.pattern.test(claim);
+    if (hit) return { matched: true, label: entry.label };
   }
   return { matched: false, label: null };
 }
@@ -356,6 +419,28 @@ export function normalizeForComparison(text: string): string {
     .replace(/[^\w\s]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * PR 399 round 3: how much of a proposal's own text an edit must keep. Token overlap (Dice coefficient: twice the shared
+ * tokens over both lengths) over the text normalizeForComparison leaves, so case and punctuation do not count. A typo,
+ * a changed word or an added clause scores well above this; text about something else scores near zero. Below it the
+ * edit is refused, so an edit cannot stand in for a fresh guess at what the store holds. Dice and not Jaccard because
+ * these are one-sentence claims: replacing one word of six scores 0.57 on Jaccard and 0.73 on Dice.
+ */
+export const EDIT_MIN_SIMILARITY = 0.6;
+
+/** Token overlap of two texts, 0 to 1, after normalizeForComparison. Identical normalized text is 1. */
+export function editSimilarity(a: string, b: string): number {
+  const na = normalizeForComparison(a);
+  const nb = normalizeForComparison(b);
+  if (na === nb) return 1;
+  const ta = new Set(na.split(' ').filter((t) => t.length > 0));
+  const tb = new Set(nb.split(' ').filter((t) => t.length > 0));
+  let shared = 0;
+  for (const t of ta) if (tb.has(t)) shared++;
+  const total = ta.size + tb.size;
+  return total === 0 ? 0 : (2 * shared) / total;
 }
 
 // --- Unicode tricks ---

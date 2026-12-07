@@ -1,16 +1,53 @@
 # --- Build stage ---
-FROM node:22-slim AS builder
+# S102: pinned to a digest, and the toolchain is installed rather than hoped for.
+#
+# WHAT BROKE. `FROM node:22-slim` is a floating tag. The builder stage ran a bare
+# `npm ci` with no build toolchain, so it depended entirely on `prebuild-install`
+# finding a prebuilt binary for better-sqlite3-multiple-ciphers. On 2026-08-25
+# the tag moved to node v22.23.2, no prebuild matched the new ABI, npm fell back
+# to `node-gyp rebuild`, and this stage has no python3, make or g++. The
+# PRODUCTION stage below has installed exactly those three since PR #132; the
+# builder never did and got away with it for as long as a prebuild happened to
+# exist. A PR that built green an hour earlier from the same base commit failed
+# on the next run with no diff between them, which is what an unpinned base image
+# looks like from the inside.
+#
+# BOTH FIXES, because they answer different questions. The digest makes the
+# build reproducible: the same commit produces the same image next month, and a
+# base-image change becomes a reviewable diff rather than a surprise. The
+# toolchain makes it survivable: the next deliberate digest bump cannot fail this
+# way, whatever prebuilds exist that day. Either alone leaves the other hole.
+#
+# To bump: pull the tag, read the digest, change both FROM lines together, and
+# let CI build it. They are pinned to the same digest on purpose, since a builder
+# and a production stage on different node versions is a native-ABI mismatch
+# waiting for a rebuild to expose it.
+FROM node:22-slim@sha256:e9bff3a454208b46a1f96da92878cc7f56a2a41ceac2216825be3177736896b5 AS builder
 
 WORKDIR /app
 
+# The native modules need a compiler when no prebuilt binary matches the node
+# ABI. Installed here for the same reason the production stage installs it: a
+# build that only works when someone else has published a binary is not a build.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY package.json package-lock.json tsconfig.json ./
+# S96: npm runs the `prepare` lifecycle during `npm ci`, and prepare is
+# `node scripts/install-hooks.mjs`. Without this line the file is not in the
+# build context yet and `npm ci` dies with Cannot find module. It broke on the
+# commit that replaced husky with the installer, stayed broken for eight
+# commits, and nothing noticed because CI never built the image. The script
+# itself handles a context with no .git: it prints that hooks were not wired and
+# exits 0, which is exactly what a Docker build should see.
+COPY scripts/install-hooks.mjs scripts/install-hooks.mjs
 RUN npm ci
 
 COPY src/ src/
 RUN npm run build
 
 # --- Production stage ---
-FROM node:22-slim AS production
+FROM node:22-slim@sha256:e9bff3a454208b46a1f96da92878cc7f56a2a41ceac2216825be3177736896b5 AS production
 
 WORKDIR /app
 

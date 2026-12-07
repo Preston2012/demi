@@ -9,6 +9,8 @@ import { writeFileSync, mkdirSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { execSync } from 'node:child_process';
 import type { PublicBenchFixture, PublicBenchReport, PublicBenchQuestionResult } from './runner-base.js';
+import { JUDGE_SYSTEM_CANONICAL } from '../../product/scorer.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
 
 const MAB_LIKE_JUDGE = `You are a strict benchmark evaluator. Respond ONLY with "yes" or "no".
 
@@ -69,7 +71,6 @@ export async function runFixture(opts: {
   for (const scenario of fixture.scenarios) {
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
     let seeded = 0;
@@ -94,6 +95,10 @@ export async function runFixture(opts: {
     for (const q of scenario.queries) {
       const totalStart = performance.now();
       let predicted = '';
+      // S94: undefined rather than a default. A missing confidence must reach
+      // the scorecard as missing, because a defaulted number would be counted.
+      let confidence: number | undefined;
+      let confidenceSource: string | undefined;
       let retrieved_count = 0;
       let retrieved_ids: string[] = [];
       let context_text_len = 0;
@@ -101,17 +106,39 @@ export async function runFixture(opts: {
       let error: string | undefined;
       try {
         const tStart = performance.now();
-        const search = await dispatch.search(q.question, maxRules);
+        const search = await dispatch.search(q.question, maxRules, undefined, BENCH_PRINCIPAL);
         retrieval_ms = performance.now() - tStart;
         retrieved_count = (search as any).raw?.candidates?.length ?? 0;
         retrieved_ids = ((search as any).raw?.candidates ?? []).map((c: any) => c.id);
         context_text_len = search.contextText?.length ?? 0;
 
         const userPrompt = `Context:\n${search.contextText}\n\nQuestion: ${q.question}`;
-        // S65 prompt-audit pass 2: stable cacheKey for product-bench answer pass.
-        predicted = await callLLM(answerModel, answerPromptTemplate, userPrompt, 200, 0, {
-          cacheKey: 'demiurge:product-bench:answer:v1',
-        });
+        // S94: capture answer-time confidence, without changing what is asked.
+        //
+        // On a logprob-capable model with DEMIURGE_CALIBRATED_PROMPTING off,
+        // callLLMWithConfidence sends the IDENTICAL system prompt (client.ts,
+        // the supportsLogprobs branch) and only asks the provider for logprobs
+        // as well, so the answer path is unchanged and archived runs stay
+        // comparable. On a model without logprobs it would append a self-report
+        // instruction, which IS a prompt change, so those keep the plain call
+        // and record no confidence. `confidence_coverage` reports that
+        // truthfully rather than the run inventing a number.
+        const { callLLMWithConfidence, supportsLogprobs } = await import('../../llm-caller.js');
+        if (supportsLogprobs(answerModel)) {
+          const rich = await callLLMWithConfidence(answerModel, answerPromptTemplate, userPrompt, 200, 0, {
+            cacheKey: 'demiurge:product-bench:answer:v1',
+            query: q.question,
+            retrievedFactCount: retrieved_count,
+          });
+          predicted = rich.text;
+          confidence = rich.confidence;
+          confidenceSource = rich.source;
+        } else {
+          // S65 prompt-audit pass 2: stable cacheKey for product-bench answer pass.
+          predicted = await callLLM(answerModel, answerPromptTemplate, userPrompt, 200, 0, {
+            cacheKey: 'demiurge:product-bench:answer:v1',
+          });
+        }
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
       }
@@ -125,14 +152,9 @@ export async function runFixture(opts: {
       try {
         // S65 prompt-audit pass 2: tightened system prompt (was generic
         // 'strict benchmark evaluator' without yes/no contract) + cacheKey.
-        judgeOut = await callLLM(
-          judgeModel,
-          'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
-          judgePrompt,
-          5,
-          0,
-          { cacheKey: 'demiurge:product-bench:judge:v1' },
-        );
+        judgeOut = await callLLM(judgeModel, JUDGE_SYSTEM_CANONICAL, judgePrompt, 5, 0, {
+          cacheKey: 'demiurge:product-bench:judge:v1',
+        });
       } catch (err) {
         error = error ?? (err instanceof Error ? err.message : String(err));
       }
@@ -146,6 +168,8 @@ export async function runFixture(opts: {
         expected: q.expected,
         predicted,
         correct,
+        confidence,
+        confidenceSource,
         retrieved_count,
         retrieved_ids,
         context_text_len,

@@ -16,7 +16,7 @@ on or before asked_at, then queries with the question text under a 6-second
 time budget.
 
 Usage:
-  python3 fetch-dialsim-fixture.py --shows friends bigbang theoffice --mode mini --out /workspaces/shared/dialsim-mini.json
+  python3 fetch-dialsim-fixture.py --shows friends bigbang theoffice --mode mini --out ./out/dialsim-mini.json
 """
 
 import argparse

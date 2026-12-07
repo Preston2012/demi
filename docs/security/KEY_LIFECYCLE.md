@@ -40,7 +40,7 @@ reintroduce exactly the trust dependency the product exists to avoid. The cost
 is that operator discipline is the only thing standing between a lost key and
 lost data, which the warning above makes explicit.
 
-> This posture is the recommended decision for the WB ops session; Preston
+> This posture is the recommended decision for the operator; the owner
 > ratifies it there. If he wants an escrow mechanism, it becomes a follow-up.
 
 ## Rotation
@@ -60,12 +60,12 @@ Rotate after any suspected exposure, on a recurring cadence (recommended every
 ## Rotation drill record
 
 A rotation path that has never been exercised is a path you cannot trust. The
-WB ops session must run one real `DEMIURGE_DB_KEY` rotation end to end on the
+The operator must run one real `DEMIURGE_DB_KEY` rotation end to end on the
 `demiurge-test` instance and record it below.
 
 | Date | Key | Instance | Result | Operator |
 | --- | --- | --- | --- | --- |
-| _pending_ | `DEMIURGE_DB_KEY` | demiurge-test | _owed: WB ops session_ | _pending_ |
+| _pending_ | `DEMIURGE_DB_KEY` | demiurge-test | _owed: operator_ | _pending_ |
 
 After the drill, replace the pending row with the real outcome (verified row
 count read under the new key, engine restarted clean). Until that row is filled

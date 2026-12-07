@@ -87,8 +87,34 @@ export function isModelAvailable(model: string): boolean {
  * ONLY when zero providers are configured (a hard misconfiguration that
  * boot validation catches separately).
  */
+/**
+ * S96 2026-08-23, Preston's ruling: providers banned by policy, never routed to,
+ * whatever any chain says and whatever keys exist.
+ *
+ * This is deliberately NOT a deletion from CELL_CHAINS. Those chains are a
+ * measured ranking of all six providers, one model each, and the suite asserts
+ * that shape; deleting a row would lose the measured order and break a real
+ * design invariant. A ban is policy, so it belongs in the filter.
+ *
+ * deepseek: the read-path injection scanner sends the assembled retrieval
+ * payload, the memory text itself, to whichever model heads its chain, and
+ * deepseek headed two of them under a comment reading "pure cost order". It
+ * stores and processes in the PRC. 759,022 input tokens went that way before it
+ * was found. Removing the key stops it on a host; this stops it in the code, so
+ * a re-added key routes nothing.
+ */
+export const PROVIDER_DENYLIST: ReadonlySet<Provider> = new Set<Provider>(['deepseek']);
+
+/** True when policy forbids this model's provider, regardless of key presence. */
+export function isProviderDenied(model: string): boolean {
+  return PROVIDER_DENYLIST.has(getProviderName(model));
+}
+
 export function filterChain(models: readonly string[]): string[] {
-  const filtered = models.filter(isModelAvailable);
+  const allowed = models.filter((m) => !isProviderDenied(m));
+  const filtered = allowed.filter(isModelAvailable);
   if (filtered.length > 0) return filtered;
-  return DEFAULT_ORDER.filter(isModelAvailable);
+  // The last-resort order is subject to the same ban: a denied provider must not
+  // reappear because everything else was unavailable.
+  return DEFAULT_ORDER.filter((m) => !isProviderDenied(m)).filter(isModelAvailable);
 }

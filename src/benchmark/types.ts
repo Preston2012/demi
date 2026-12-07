@@ -40,6 +40,18 @@ export interface BenchmarkResult {
   correct: boolean;
   factsHit: string[];
   factsMissed: string[];
+  /**
+   * S91: did the answer ASSERT something the expected answer contradicts?
+   *
+   * `undefined` means no verdict was taken (no contradiction judge supplied),
+   * and the scorecard reports that population as `unclassified` rather than
+   * assuming innocence. `false` is a positive finding: the answer is incomplete
+   * but says nothing false. See src/benchmark/scorecard/types.ts `Outcome`.
+   */
+  contradicted?: boolean;
+  /** S91: fraction of requiredFacts covered (factsHit / requiredFacts). Lets the
+   *  scorecard separate "answered nothing" from "answered most of it". */
+  coverage?: number;
   retrievalTimeMs: number;
   totalTimeMs: number;
   injectedContext?: string;

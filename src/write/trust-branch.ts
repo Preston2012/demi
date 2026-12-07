@@ -5,7 +5,8 @@ import type { DedupResult } from './dedup.js';
 import type { ValidationResult } from './validators.js';
 import { sanitizeFTSQuery } from '../retrieval/lexical.js';
 import { claimsRelated } from './claim-similarity.js';
-import { isSingleValuedSubject } from './subject-cardinality.js';
+import { isSingleValuedSubject, normalizeSubject } from './subject-cardinality.js';
+import { offByDefault, onByDefault } from '../config/flag-defaults.js';
 import { isTestMode } from './test-mode.js';
 import { recordDecision } from '../telemetry/index.js';
 
@@ -50,6 +51,8 @@ export interface TrustBranchResult {
   supersedes: string[];
   needsConsensus: boolean;
   needsSpotCheck: boolean;
+  /** Set on every result whose action is 'rejected'. */
+  rejection?: RejectionInfo;
 }
 
 export interface TrustBranchConfig {
@@ -86,10 +89,6 @@ async function findConflicts(
   userId: string,
   newValidFrom: string | undefined,
 ): Promise<ConflictScan> {
-  // Sanitize subject for FTS5 (hyphens are NOT operators, not negation)
-  const ftsSubject = sanitizeFTSQuery(subject);
-  if (!ftsSubject) return { supersedes: [], conflicts: [] };
-
   // Cardinality gate (refusal-first): only single-valued subjects (one current
   // value per user, e.g. location, employer) may supersede or conflict.
   // Multi-valued and unknown subjects (languages, hobbies, likes) are additive:
@@ -99,28 +98,78 @@ async function findConflicts(
   // "speaks Spanish" would otherwise supersede "speaks English".
   if (!isSingleValuedSubject(subject)) return { supersedes: [], conflicts: [] };
 
-  // Search for memories with the same subject (scoped to this user)
-  const candidates = await repo.searchFTS(ftsSubject, 20, userId);
+  // S86 (F-D2-3): pick the supersession candidate source. With the dedup-scaling
+  // flag ON, scan by canonical subject through the index, current-only and
+  // uncapped, so the true conflicting fact is never ranked below a top-20 cut as
+  // the store grows, and synonym surfaces ("city"/"location") collapse to one
+  // key. Flag OFF keeps the exact prior behavior (searchFTS top-20 + raw subject
+  // equality) as the A/B baseline.
+  const scaling = offByDefault(process.env.DEMIURGE_DEDUP_SCALING);
+  let records;
+  if (scaling) {
+    records = await repo.findCurrentByCanonicalSubject(
+      normalizeSubject(subject),
+      userId,
+      newValidFrom ?? new Date().toISOString(),
+    );
+  } else {
+    // Sanitize subject for FTS5 (hyphens are NOT operators, not negation)
+    const ftsSubject = sanitizeFTSQuery(subject);
+    if (!ftsSubject) return { supersedes: [], conflicts: [] };
+    const candidates = await repo.searchFTS(ftsSubject, 20, userId);
+    records = candidates.map((c) => c.record);
+  }
 
-  const supersedes: string[] = [];
+  // Packet H tier 1c: supersedes carries the anchor alongside the id so the
+  // list can be ordered newest-first before it leaves this function. The
+  // scalar memories.supersedes column holds ONE id, and "the most recent value
+  // this write replaced" is the only defensible choice for which one; deciding
+  // it here, where the anchors are already in hand, avoids a second getByIds
+  // on the write path purely to re-establish an ordering we just computed.
+  const supersedesWithAnchor: Array<{ id: string; anchor: number }> = [];
   const conflicts: string[] = [];
   const normalizedClaim = claim.toLowerCase().trim();
 
-  // Anchor for temporal comparison: prefer explicit validFrom; if absent, no anchor.
-  const newAnchor = newValidFrom ? Date.parse(newValidFrom) : NaN;
+  // Anchor for temporal comparison: prefer explicit validFrom.
+  //
+  // S87: when the caller omits validFrom the anchor was NaN, and the supersede
+  // branch below requires a finite anchor, so such a write could never
+  // supersede. It landed as a conflict and two current values stayed live for a
+  // single-valued subject, which is how a confident wrong answer gets served.
+  // MCP add_memory makes validFrom optional and hosts do omit it: measured on
+  // the dogfood store 2026-08-13, 966 of 4656 memories had no anchor, being
+  // effectively every write since June. This is gap (4) of the F-D2-3 scan;
+  // gaps (1) raw-subject match, (2) unregistered "workplace" and (3) the FTS
+  // top-20 cap were all closed by S86 #164.
+  //
+  // The fallback is now, which is the createdAt this record is about to
+  // receive. That mirrors the existing side, which already falls back to
+  // createdAt, and the candidate scan above, which already defaults to now.
+  // Imports and backfills carry an explicit validFrom, so a late-arriving old
+  // fact still cannot supersede a newer one. An unparseable validFrom is
+  // treated as absent rather than silently blocking supersession.
+  //
+  // Packet H tier 1d, gate 1: this default flips OFF -> ON. The measurement
+  // above is the argument: roughly a fifth of writes carry no validFrom, and
+  // without a finite anchor the supersede branch below cannot fire, so those
+  // writes could never supersede ANYTHING no matter what else was fixed. That
+  // makes the anchor gap a hard ceiling on the supersession measurement this
+  // packet exists to take. DEMIURGE_SUPERSESSION_ANCHOR_DEFAULT=false remains
+  // the escape hatch and the A/B baseline.
+  const anchorDefault = onByDefault(process.env.DEMIURGE_SUPERSESSION_ANCHOR_DEFAULT);
+  const parsedNewAnchor = newValidFrom ? Date.parse(newValidFrom) : NaN;
+  const newAnchor = Number.isFinite(parsedNewAnchor) ? parsedNewAnchor : anchorDefault ? Date.now() : NaN;
 
-  for (const candidate of candidates) {
-    const record = candidate.record;
-
+  for (const record of records) {
     // Skip rejected/deleted memories
     if (record.trustClass === TrustClass.REJECTED) continue;
 
-    // Same subject, different claim, AND claims are about the same topic
-    if (
-      record.subject.toLowerCase() === subject.toLowerCase() &&
-      record.claim.toLowerCase().trim() !== normalizedClaim &&
-      claimsRelated(claim, record.claim)
-    ) {
+    // Same subject (canonical when scaling, raw otherwise), different claim, AND
+    // claims about the same topic.
+    const sameSubject = scaling
+      ? normalizeSubject(record.subject) === normalizeSubject(subject)
+      : record.subject.toLowerCase() === subject.toLowerCase();
+    if (sameSubject && record.claim.toLowerCase().trim() !== normalizedClaim && claimsRelated(claim, record.claim)) {
       // S49: classify temporal relationship.
       // Existing fact's anchor: validAt (Packet A canonical) → validFrom (legacy) → createdAt
       const existingAnchorStr = record.validAt ?? record.validFrom ?? record.createdAt;
@@ -130,14 +179,16 @@ async function findConflicts(
       // AND the existing fact is strictly older than the new one.
       // Without explicit ordering, treat as a genuine conflict (current behavior).
       if (Number.isFinite(newAnchor) && Number.isFinite(existingAnchor) && existingAnchor < newAnchor) {
-        supersedes.push(record.id);
+        supersedesWithAnchor.push({ id: record.id, anchor: existingAnchor });
       } else {
         conflicts.push(record.id);
       }
     }
   }
 
-  return { supersedes, conflicts };
+  // Newest first. Ties keep scan order, which is stable for a given store.
+  supersedesWithAnchor.sort((a, b) => b.anchor - a.anchor);
+  return { supersedes: supersedesWithAnchor.map((s) => s.id), conflicts };
 }
 
 /**
@@ -185,13 +236,51 @@ export async function classifyTrust(
 ): Promise<TrustBranchResult> {
   const confidence = resolveConfidence(input);
   const result = await classifyTrustInner(input, repo, config, validation, dedup, userId, confidence);
+  // Packet H T0.2: `outcome` used to repeat `branch_taken`, so the two columns
+  // were copies and the store could not say WHY a write was dropped. The reason
+  // is computed on every branch and was thrown away; it is now the outcome, and
+  // the counts that produced it go in inputs_json so a drop can be classified
+  // without re-running the pipeline.
   recordDecision({
     decision_type: 'trust_branch',
     branch_taken: result.action,
     confidence,
-    outcome: result.action,
+    outcome: result.reason,
+    inputs: {
+      validation_valid: validation.valid,
+      dedup_match_type: dedup.matchType,
+      conflicts_count: result.conflictsWith.length,
+      supersedes_count: result.supersedes.length,
+      needs_consensus: result.needsConsensus,
+      trust_class: result.trustClass,
+      source: input.source ?? null,
+    },
   });
   return result;
+}
+
+/**
+ * PR 399 round 4: every way the write path can refuse a write, by what the refusal depended on. A caller that must not
+ * learn about stored memories (a reviewer deciding a proposal) acts on this and never on the reason text.
+ *   validation: the submitted text alone (format, length, injection and content screens);
+ *   duplicate:  the text matched a stored memory;
+ *   consensus:  the evaluators weighed the text against the memories it conflicts with.
+ * A new refusal gets a new kind here, and REJECTION_READS_STORE below will not compile until it says whether that
+ * refusal read the store.
+ */
+export type RejectionKind = 'validation' | 'duplicate' | 'consensus';
+
+/** True when a refusal of this kind depended on stored memories. Exhaustive over RejectionKind by construction. */
+export const REJECTION_READS_STORE: Record<RejectionKind, boolean> = {
+  validation: false,
+  duplicate: true,
+  consensus: true,
+};
+
+export interface RejectionInfo {
+  kind: RejectionKind;
+  /** The stored memories the refusal turned on. For operators only; never shown to a reviewer. */
+  matchedIds: string[];
 }
 
 async function classifyTrustInner(
@@ -202,6 +291,7 @@ async function classifyTrustInner(
   dedup: DedupResult,
   userId: string,
   confidence: number,
+  ignoreDuplicate = false,
 ): Promise<TrustBranchResult> {
   const subject = input.subject || 'unknown';
 
@@ -251,6 +341,7 @@ async function classifyTrustInner(
       supersedes: [],
       needsConsensus: false,
       needsSpotCheck: false,
+      rejection: { kind: 'validation', matchedIds: [] },
     };
   }
 
@@ -261,7 +352,17 @@ async function classifyTrustInner(
   // was supposed to close. If a bench fixture collides at cosine 0.95,
   // rebuild the fixture with rejection sampling (see
   // src/benchmark/cross-session-temporal/bake.ts for the canonical pattern).
-  if (dedup.isDuplicate) {
+  if (dedup.isDuplicate && !ignoreDuplicate) {
+    // F29: a copy of a row nobody approved does not pre-empt a write that
+    // would itself be approved. Classify as if there were no copy; only when
+    // that answer is confirmed or stored does the write go through. A write
+    // that would only join the copy in quarantine is still a duplicate.
+    if (dedup.existingUnapproved) {
+      const would = await classifyTrustInner(input, repo, config, validation, dedup, userId, confidence, true);
+      if (would.action === 'confirmed' || would.action === 'stored') {
+        return { ...would, reason: `${would.reason} (unapproved copy ${dedup.existingId} left for review)` };
+      }
+    }
     return {
       action: 'rejected',
       trustClass: TrustClass.REJECTED,
@@ -272,6 +373,7 @@ async function classifyTrustInner(
       supersedes: [],
       needsConsensus: false,
       needsSpotCheck: false,
+      rejection: { kind: 'duplicate', matchedIds: dedup.existingId ? [dedup.existingId] : [] },
     };
   }
 

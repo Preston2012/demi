@@ -14,7 +14,7 @@
  * loads and validates, no DB, no engine bootstrap.
  */
 
-import { v4 as uuid } from 'uuid';
+import { randomUUID as uuid } from 'node:crypto';
 import { computeEntryHash } from '../../../repository/audit-log.js';
 import type { AuditEntry, AuditAction } from '../../../schema/audit.js';
 

@@ -25,7 +25,12 @@ export type BenchId =
   | 'mab'
   | 'dialsim'
   | 'ece-brier'
-  | 'security-frame-inject';
+  | 'security-frame-inject'
+  // S94: three benches that ran for months and then vanished, because the
+  // loader carried no prefix for them. Same runner shape as the rest.
+  | 'attribution'
+  | 'paraphrase'
+  | 'stale-memory';
 
 /** The full set of bench filename prefixes we recognise, including the two
  *  (amb, recall) we deliberately skip. Used by the loader to classify files. */
@@ -111,6 +116,29 @@ export interface LoadResult {
 }
 
 /**
+ * S91: the disjoint per-question outcome, replacing the single `wrong` boolean
+ * as the thing the product steers by.
+ *
+ * The old model had three states (correct / abstained / wrong) where `wrong`
+ * meant "not correct", and `correct` meant "fact coverage >= 0.5". That folded
+ * two different failures into one number: asserting something false, and
+ * answering truthfully but incompletely. They have opposite fixes, and only the
+ * first is a hallucination, so a refusal-first product cannot optimize the sum.
+ *
+ *  correct       answered, met the coverage bar
+ *  abstained     engine declined
+ *  over_answer   answered a gold-decline question (tracked in the abstention drill)
+ *  contradicted  answered, asserted something the gold facts contradict  <- THE metric
+ *  incomplete    answered, asserted nothing false, just under the coverage bar
+ *  unclassified  answered, not correct, and NO contradiction verdict exists
+ *
+ * `unclassified` is load-bearing. It is what every pre-S91 archived result
+ * normalizes to, and it exists so `wrong_confident_rate` reads 0 only when it
+ * has actually been measured, never because the verdict was missing.
+ */
+export type Outcome = 'correct' | 'abstained' | 'over_answer' | 'contradicted' | 'incomplete' | 'unclassified';
+
+/**
  * The unified per-question record. Every per-question bench normalizes into
  * this single shape so the cross-bench DEEP views (spec §5) can pool by one
  * taxonomy. See `normalize.ts` for the per-bench derivation table.
@@ -161,12 +189,76 @@ export interface NormalizedRecord {
   /** Engine declined (from gate-log shadow verdict or canonical decline
    *  string). Defaults false when no gate log is supplied. */
   abstained: boolean;
-  /** Hallucination: answered AND wrong AND the question was answerable. */
+  /**
+   * LEGACY: answered AND not-correct AND the question was answerable.
+   *
+   * S91: this field is NOT the hallucination rate and never was. `correct` is
+   * fact-coverage >= correctThreshold, so a true-but-partial answer sets
+   * `wrong` too. It is kept, bit-for-bit unchanged, so every historical
+   * baseline stays comparable; `outcome` subdivides it. The invariant is
+   *   wrong === (outcome is 'contradicted' | 'incomplete' | 'unclassified')
+   * and is asserted in tests/unit/scorecard-outcome-split.test.ts.
+   */
   wrong: boolean;
+  /**
+   * S91: did the answer ASSERT something the gold facts contradict?
+   *
+   * null = no verdict in the source JSON. Every result archived before S91
+   * lacks it, so null is the norm, not an edge case, and it must surface as
+   * `unclassified` rather than being guessed from coverage. Stamped at bench
+   * time by the contradiction judge (semantic-evaluator.ts), because the
+   * scorecard is a pure no-I/O overlay and cannot call a judge itself.
+   */
+  contradicted: boolean | null;
+  /** S91: fact-coverage fraction the judge produced (0-1), when recorded. */
+  coverage: number | null;
+  /**
+   * S94: the answer-time confidence the run recorded, 0-1, or null.
+   *
+   * null is the norm on anything archived before S94, exactly like
+   * `contradicted`. It must stay null rather than defaulting, because a
+   * defaulted 0 would report every answer as unconfident and a defaulted 1
+   * would report every wrong answer as wrong-and-confident. `wrong_confident_rate`
+   * carries no confidence term at all; this field is what makes the joint
+   * metric `wrong_and_confident_rate` computable.
+   */
+  confidence: number | null;
+  /**
+   * S94: where that number came from ('logprobs' | 'self-report' |
+   * 'linguistic-fallback'), when the run recorded it. A rate built mostly on
+   * linguistic-fallback is a different claim than one built on logprobs, so the
+   * source travels with the number.
+   */
+  confidence_source: string | null;
+  /** S91: the disjoint outcome. Derived; see `recomputeOutcome`. */
+  outcome: Outcome;
 
   // ---- payload (drills / debugging) ----
   predicted: string | null;
   expected: string | null;
+  /**
+   * S94: the checklist a rubric-graded question is scored against, when the run
+   * recorded one. Beam's rubric-graded abilities have no single reference
+   * answer, so `expected` is empty and THIS is the ground truth. Empty means the
+   * row is scored against `expected` in the usual way.
+   */
+  required_facts: string[];
+
+  /**
+   * How many memories the engine actually put in front of the answer model.
+   *
+   * S102: added because a run that retrieved NOTHING is a harness failure and
+   * not a result, and without this the scorecard could only see the symptom.
+   * Five archived LOCOMO runs scored exactly 0.000 from a seeder partition
+   * mismatch and were then counted as data points in VARIANCE.md, producing a
+   * sigma of 19.4pp out of five failures and one success.
+   *
+   * Every bench spells it differently and none was mapped: LOCOMO
+   * memories_injected, ece-brier retrieved_count, BEAM and LME facts_seeded.
+   * null means the bench did not record one, which is NOT zero and must never
+   * be read as zero.
+   */
+  retrieved_count: number | null;
 
   // ---- latency (canonicalized; locomo *_time_ms renamed) ----
   retrieval_ms: number | null;
@@ -211,8 +303,42 @@ export interface CellStats {
   accuracy: number;
   /** abstained / n. */
   abstention_rate: number;
-  /** answered-and-wrong-and-answerable / n. */
+  /** LEGACY: answered-and-not-correct-and-answerable / n. Unchanged from S78 so
+   *  historical baselines stay comparable. Equals the sum of the three rates
+   *  below. Not the hallucination rate; see `wrong_confident_rate`. */
   wrong_rate: number;
+  /** S91 NORTH STAR: contradicted / n. Answered and asserted something false.
+   *  Only meaningful when `unclassified_rate` is 0. */
+  wrong_confident_rate: number;
+  /** S91: incomplete / n. True but under the coverage bar. Not a hallucination. */
+  incomplete_rate: number;
+  /** S91: unclassified / n. Not-correct answers with NO contradiction verdict.
+   *  Non-zero means wrong_confident_rate is UNMEASURED, not good. */
+  unclassified_rate: number;
+  /** S91: over_answer / n. Answered a gold-decline question. */
+  over_answer_rate: number;
+  /** S94: rows carrying a confidence / n. Below 1, every rate below is a FLOOR:
+   *  a row with no confidence cannot be counted as confident. Zero means the
+   *  three metrics below are null, never 0. */
+  confidence_coverage: number;
+  /**
+   * S94 PUBLIC GOAL: (wrong AND confidence >= CONFIDENT_THRESHOLD) / n.
+   *
+   * This is the joint metric, and it is NOT `wrong_confident_rate`, which is
+   * the contradiction rate and has no confidence term. null when no row in the
+   * cell carries a confidence, because 0 would read as a perfect score on a
+   * measurement that never happened.
+   */
+  wrong_and_confident_rate: number | null;
+  /** S94: (contradicted AND confidence >= threshold) / n. The strictest read:
+   *  asserted something false and was sure of it. null when coverage is 0. */
+  contradicted_and_confident_rate: number | null;
+  /** S94: mean confidence over answered-correct rows that carry one. Paired
+   *  with the next field it is the separation: if they are equal, the signal
+   *  cannot gate anything. null when no such row carries a confidence. */
+  mean_confidence_correct: number | null;
+  /** S94: mean confidence over `wrong` rows that carry one. */
+  mean_confidence_wrong: number | null;
   /** Latency percentiles over non-null values; null when none present. */
   retrieval_ms_p50: number | null;
   retrieval_ms_p95: number | null;
@@ -249,6 +375,9 @@ export interface ScorecardReport {
   /** Content hash of the classifier that produced query_type_unified. */
   classifier_hash: string;
   correct_threshold: number;
+  /** S94: the confidence cutoff the joint metrics were computed at. Stated in
+   *  the report because a rate whose threshold is implicit is not comparable. */
+  confident_threshold: number;
   total_records: number;
   benches: BenchId[];
   /** BROAD view 1: per-bench overall stats. */
@@ -277,13 +406,22 @@ export interface ScorecardReport {
 }
 
 export interface TargetEval {
-  metric: 'abstention_rate' | 'wrong_rate';
+  metric: 'abstention_rate' | 'wrong_rate' | 'wrong_confident_rate';
   scope: string;
   value: number;
   threshold: number;
-  /** true when within target. Adversarial benches read high, report per-bench
-   *  so an adversarial bench never masks the real-distribution read (spec §5). */
-  pass: boolean;
+  /**
+   * true when within target. Adversarial benches read high, report per-bench
+   * so an adversarial bench never masks the real-distribution read (spec §5).
+   *
+   * S91: `null` means NOT MEASURED, and is distinct from false. It is set on
+   * `wrong_confident_rate` whenever the slice still holds `unclassified`
+   * records, so a 0.0% value from missing judge verdicts can never render as a
+   * passing target.
+   */
+  pass: boolean | null;
+  /** S91: why `pass` is null, rendered next to the row. */
+  note?: string;
 }
 
 export interface DivergenceReport {
@@ -331,6 +469,17 @@ export interface FingerprintVariance {
   per_cell: CellSigma[];
   /** the commits/timestamps that fed this group, for trace. */
   run_refs: Array<{ commit: string; timestamp: string; n: number; accuracy: number }>;
+  /**
+   * Runs dropped from this group's sigma as harness failures rather than
+   * results.
+   *
+   * S102: reported rather than silently omitted, because a smaller n with no
+   * reason is indistinguishable from a cell nobody ran, and that ambiguity is
+   * the same shape as the defect the exclusion exists to fix. Five archived
+   * LOCOMO runs at exactly 0.000 had been averaged into this report, giving
+   * 7.9 percent plus or minus 19.4pp out of five failures and one success (F-0005).
+   */
+  excluded_runs: Array<{ file: string; commit: string; timestamp: string; n: number; reason: string }>;
 }
 
 /** A (bench, fingerprint, qtier) with too few runs to measure sigma (§13.3). */
@@ -370,6 +519,26 @@ export interface VarianceReport {
   groups: FingerprintVariance[];
   needs_repeats: NeedsRepeats[];
   timeseries: CellTimeseries[];
+  /**
+   * Every run excluded as a harness failure, across all groups, carrying the
+   * group it was dropped from.
+   *
+   * S103: the per-group field existed and no renderer read it, so an excluded
+   * run left no trace in the artefact a person actually reads, which is the
+   * same shape as the defect the exclusion exists to fix (G-047). A group whose
+   * runs were ALL excluded returns before a group object is built, so this is
+   * the only place that group's detail survives at all.
+   */
+  excluded_runs: Array<{
+    bench: BenchId;
+    qtier: QTier;
+    fingerprint: string;
+    file: string;
+    commit: string;
+    timestamp: string;
+    n: number;
+    reason: string;
+  }>;
 }
 
 // =====================================================================
@@ -425,6 +594,24 @@ export interface GateFailure {
   kind: 'overall' | 'cell';
 }
 
+/**
+ * A group the baseline could not judge: it holds entries for this bench and
+ * qtier, and none of them is comparable to this run.
+ *
+ * This is deliberately NOT a GateFailure. A regression and an unjudgeable
+ * comparison are different answers and must not share a channel: rendering one
+ * as the other put NaN thresholds in the regressions table and told a reader a
+ * run had regressed when in truth nothing had been compared. It is also not a
+ * pass, because a number produced across two configurations cannot distinguish
+ * a quality move from a configuration change (I-412).
+ */
+export interface GateUnjudgeable {
+  bench: BenchId;
+  qtier: QTier;
+  observed: number;
+  reason: string;
+}
+
 export interface DriftWarning {
   bench: BenchId;
   cell: string;
@@ -448,6 +635,12 @@ export interface GateResult {
    * R29-N1 failure mode), and the caller must hard-fail rather than pass green.
    */
   matchedCells: number;
+  /**
+   * Groups the baseline holds entries for but cannot judge. Non-empty means the
+   * gate did not cover the tree, which the caller reports as its own exit code
+   * rather than as green or as a regression.
+   */
+  unjudgeable: GateUnjudgeable[];
 }
 
 /** Structured error base so callers can distinguish tool errors from bugs. */

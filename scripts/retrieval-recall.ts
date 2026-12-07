@@ -7,11 +7,22 @@
  * if the answer isn't retrieved, no prompt can fix it.
  *
  * Usage: npx tsx scripts/retrieval-recall.ts --max-rules 25
+ *
+ * S95: this script threw on every run. It destructured seedConversationFacts
+ * from the seeder, which stopped exporting that name at the S67 ingest
+ * lockdown, so the import produced undefined and the first call died with "not
+ * a function". Nothing under scripts/ was type checked, so a compiler never saw
+ * it. It now seeds the way the live LOCOMO runner does, through
+ * seedConversationViaIngest on the raw conversation, which is the only
+ * supported path since S67. The pre-extracted facts cache is no longer read for
+ * seeding, because under ingest the engine does its own extraction; it is still
+ * read to pick which conversations to run, so the sample is unchanged.
  */
 
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { SCRIPT_PRINCIPAL } from './principal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -41,7 +52,7 @@ async function main() {
 
   const { SqliteMemoryRepository } = await import('../src/repository/sqlite/index.js');
   const { createCoreDispatch } = await import('../src/core/dispatch.js');
-  const { seedConversationFacts } = await import('../src/benchmark/locomo-official-seeder.js');
+  const { seedConversationViaIngest } = await import('../src/benchmark/locomo-official-seeder.js');
 
   const CATEGORY_LABELS: Record<number, string> = {
     1: 'Multi-hop',
@@ -63,15 +74,24 @@ async function main() {
     await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
-    const seeded = await seedConversationFacts(dispatch, cachedFacts.facts, ci);
-    console.log(`\n[Conv ${ci}] ${seeded} memories seeded, maxRules=${maxRules}`);
+    const summary = await seedConversationViaIngest(dispatch, conv, ci);
+    console.log(
+      `\n[Conv ${ci}] ${summary.total_written} memories written of ${summary.total_extracted} extracted ` +
+        `(${summary.total_rejected} rejected, ${summary.total_errors} errors), maxRules=${maxRules}`,
+    );
+    // A retrieval-ceiling number measured against an empty store is not a
+    // ceiling, it is a zero. Fail loud rather than report 0pct recall.
+    if (summary.total_written === 0) {
+      console.error(`[Conv ${ci}] ingest wrote nothing. Recall here would measure the empty store, not retrieval.`);
+      process.exit(1);
+    }
 
     for (const qa of conv.qa) {
       if (qa.category === 5) continue; // skip adversarial
       const answer = String(qa.answer || '').toLowerCase();
       if (!answer || answer === 'n/a') continue;
 
-      const searchResult = await dispatch.search(qa.question, maxRules);
+      const searchResult = await dispatch.search(qa.question, maxRules, undefined, SCRIPT_PRINCIPAL);
       const retrievedText = searchResult.payload.memories.map((m: any) => m.claim.toLowerCase()).join(' ');
 
       // Check if key answer tokens appear in retrieved facts
@@ -80,12 +100,15 @@ async function main() {
       const recall = answerTokens.length > 0 ? matchedTokens.length / answerTokens.length : 0;
       const recalled = recall >= 0.5; // at least half the answer tokens found
 
-      if (!catStats[qa.category]) catStats[qa.category] = { total: 0, recalled: 0 };
-      catStats[qa.category].total++;
-      if (recalled) catStats[qa.category].recalled++;
+      // One lookup, one binding. The old form indexed catStats five separate
+      // times per question and every one of them was a possibly-undefined the
+      // compiler never got to see.
+      const stat = (catStats[qa.category] ??= { total: 0, recalled: 0 });
+      stat.total++;
+      if (recalled) stat.recalled++;
 
       // Log misses for first 5 per category
-      if (!recalled && catStats[qa.category].total - catStats[qa.category].recalled <= 3) {
+      if (!recalled && stat.total - stat.recalled <= 3) {
         console.log(`  MISS [${CATEGORY_LABELS[qa.category]}]: "${qa.question}"`);
         console.log(`    Answer: "${answer}"`);
         console.log(`    Matched: ${matchedTokens.join(', ') || '(none)'} / ${answerTokens.join(', ')}`);

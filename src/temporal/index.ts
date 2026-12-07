@@ -8,8 +8,10 @@
  * Our LME error analysis: 53% of errors are temporal reasoning failures.
  */
 
+import { randomUUID } from 'node:crypto';
 import { createLogger } from '../config.js';
 import type Database from 'better-sqlite3-multiple-ciphers';
+import { notOwnerArchivedPredicate, trustedMemoryReadPredicate } from '../repository/read-eligibility.js';
 
 const log = createLogger('temporal');
 
@@ -30,7 +32,8 @@ CREATE TABLE IF NOT EXISTS temporal_events (
   source_message_sequence INTEGER,
   source_memory_id TEXT,
   raw_temporal_expression TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  user_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_temporal_datetime
@@ -59,6 +62,11 @@ CREATE TRIGGER IF NOT EXISTS temporal_fts_insert AFTER INSERT ON temporal_events
   INSERT INTO temporal_events_fts(rowid, subject, verb, object, raw_temporal_expression)
   VALUES (new.rowid, new.subject, new.verb, new.object, new.raw_temporal_expression);
 END;
+
+CREATE TRIGGER IF NOT EXISTS temporal_fts_delete AFTER DELETE ON temporal_events BEGIN
+  INSERT INTO temporal_events_fts(temporal_events_fts, rowid, subject, verb, object, raw_temporal_expression)
+  VALUES ('delete', old.rowid, old.subject, old.verb, old.object, old.raw_temporal_expression);
+END;
 `;
 
 // --- Types ---
@@ -85,29 +93,85 @@ export interface TemporalEvent {
 
 // --- Store ---
 
+/**
+ * F29 trust model: what makes an event servable.
+ *
+ * An event is free text (subject, verb, object) that dispatch.search puts in
+ * front of the model as a dated timeline. Until F29 the table had no tenant
+ * column, no read took a tenant, and no read looked at the memory an event is
+ * anchored to. Any credential could write an event, and the next temporal
+ * question from ANY tenant got it, whether or not its source memory had ever
+ * been approved.
+ *
+ * Every read now takes the caller and joins the source memory. An event is
+ * served only when that memory belongs to the caller, is not deleted and passes
+ * the trust predicate, and when the event's own user_id is the caller's or NULL.
+ * NULL is a row written before the column existed (or by the low-level
+ * addEvent with no user): it has no tenant of its own, so the join to a memory
+ * the caller owns is the only thing that can vouch for it. An event with no
+ * source memory matches no join and is never served.
+ */
+const SERVABLE_FROM = `
+  FROM temporal_events te
+  JOIN memories m
+    ON m.id = te.source_memory_id
+   AND m.user_id = @userId
+   AND m.deleted_at IS NULL
+   AND ${trustedMemoryReadPredicate('m')}
+   AND ${notOwnerArchivedPredicate('m')}`;
+const OWNED = `(te.user_id = @userId OR te.user_id IS NULL)`;
+
 export class TemporalStore {
   private db: Database.Database;
 
   constructor(db: Database.Database) {
     this.db = db;
     this.db.exec(TEMPORAL_MIGRATIONS);
+    // F29: a store created before the column existed gains it here. Nothing is
+    // backfilled: a legacy row keeps NULL and is served only through the join
+    // to its source memory (see SERVABLE_FROM), so no statement has to read
+    // memories across tenants to guess an owner.
+    const cols = this.db.pragma('table_info(temporal_events)') as { name: string }[];
+    if (!cols.some((c) => c.name === 'user_id')) {
+      this.db.exec(`ALTER TABLE temporal_events ADD COLUMN user_id TEXT`);
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_temporal_user ON temporal_events(user_id)`);
     log.info('Temporal event store initialized');
   }
 
-  /** Insert a temporal event */
-  addEvent(event: TemporalEvent): void {
+  /**
+   * Insert a temporal event. `userId` stamps the owner; the dispatch path
+   * always passes it. Without it the row is written the legacy way, ownerless.
+   *
+   * The id is the caller's, and the table's key is the id alone. An id that
+   * already exists under the same owner is ignored, as before (a repeat of the
+   * same event). An id that exists under a DIFFERENT owner used to be ignored
+   * too, which let one tenant hold an id so that another tenant's event with
+   * that id never landed, in silence. That event is now stored under an id the
+   * store makes, so both exist and neither tenant can tell the other chose
+   * the same name.
+   */
+  addEvent(event: TemporalEvent, userId?: string): void {
+    const owner = userId ?? null;
+    let id = event.id;
+    const existing = this.db.prepare(`SELECT user_id AS owner FROM temporal_events WHERE id = ?`).get(id) as
+      { owner: string | null } | undefined;
+    if (existing) {
+      if (existing.owner === owner) return;
+      id = randomUUID();
+    }
     this.db
       .prepare(
         `
-      INSERT OR IGNORE INTO temporal_events
+      INSERT INTO temporal_events
         (id, subject, verb, object, event_datetime, event_end_datetime,
          event_type, granularity, confidence, source_conversation_id,
-         source_message_sequence, source_memory_id, raw_temporal_expression)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         source_message_sequence, source_memory_id, raw_temporal_expression, user_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
       )
       .run(
-        event.id,
+        id,
         event.subject,
         event.verb,
         event.object || null,
@@ -120,17 +184,21 @@ export class TemporalStore {
         event.sourceMessageSequence ?? null,
         event.sourceMemoryId || null,
         event.rawTemporalExpression || null,
+        owner,
       );
   }
 
-  /** Batch insert events */
-  addEvents(events: TemporalEvent[]): number {
+  /** Batch insert events for one owner. */
+  addEvents(events: TemporalEvent[], userId: string): number {
     const insert = this.db.transaction((evts: TemporalEvent[]) => {
       let count = 0;
       for (const e of evts) {
         try {
-          this.addEvent(e);
-          count++;
+          const before = this.db
+            .prepare(`SELECT 1 AS hit FROM temporal_events WHERE id = ? AND user_id IS ?`)
+            .get(e.id, userId);
+          this.addEvent(e, userId);
+          if (!before) count++;
         } catch (err) {
           log.warn({ id: e.id, err }, 'Failed to insert temporal event');
         }
@@ -142,99 +210,121 @@ export class TemporalStore {
     return count;
   }
 
-  /** Search events by text (FTS5) */
-  searchEvents(query: string, limit = 20): TemporalEvent[] {
+  /** Search events by text (FTS5), for one caller. */
+  searchEvents(query: string, limit: number, userId: string): TemporalEvent[] {
     const sanitized = query
-      .replace(/['\u2019]s\b/g, '')
+      .replace(/['’]s\b/g, '')
       .replace(/[^a-zA-Z0-9\s]/g, '')
       .trim()
       .split(/\s+/)
       .filter((w) => w.length > 2)
       .join(' OR ');
 
-    if (!sanitized) return [];
+    if (!sanitized || !userId) return [];
 
     const rows = this.db
       .prepare(
         `
       SELECT te.*
-      FROM temporal_events_fts fts
-      JOIN temporal_events te ON te.rowid = fts.rowid
-      WHERE temporal_events_fts MATCH ?
+      ${SERVABLE_FROM}
+      JOIN temporal_events_fts fts ON fts.rowid = te.rowid
+      WHERE temporal_events_fts MATCH @match
+        AND ${OWNED}
       ORDER BY fts.rank
-      LIMIT ?
+      LIMIT @limit
     `,
       )
-      .all(sanitized, limit) as Record<string, unknown>[];
+      .all({ match: sanitized, limit, userId }) as Record<string, unknown>[];
 
     return rows.map(this.rowToEvent);
   }
 
-  /** Get events in a datetime range */
-  getEventsInRange(startDatetime: string, endDatetime: string, limit = 50): TemporalEvent[] {
+  /** Get events in a datetime range, for one caller. */
+  getEventsInRange(startDatetime: string, endDatetime: string, limit: number, userId: string): TemporalEvent[] {
+    if (!userId) return [];
     const rows = this.db
       .prepare(
         `
-      SELECT * FROM temporal_events
-      WHERE event_datetime >= ? AND event_datetime <= ?
-      ORDER BY event_datetime ASC
-      LIMIT ?
+      SELECT te.*
+      ${SERVABLE_FROM}
+      WHERE te.event_datetime >= @start AND te.event_datetime <= @end
+        AND ${OWNED}
+      ORDER BY te.event_datetime ASC
+      LIMIT @limit
     `,
       )
-      .all(startDatetime, endDatetime, limit) as Record<string, unknown>[];
+      .all({ start: startDatetime, end: endDatetime, limit, userId }) as Record<string, unknown>[];
 
     return rows.map(this.rowToEvent);
   }
 
-  /** Get events for a specific subject */
-  getEventsBySubject(subject: string, limit = 20): TemporalEvent[] {
+  /** Get events for a specific subject, for one caller. */
+  getEventsBySubject(subject: string, limit: number, userId: string): TemporalEvent[] {
+    if (!userId) return [];
     const rows = this.db
       .prepare(
         `
-      SELECT * FROM temporal_events
-      WHERE LOWER(subject) = LOWER(?)
-      ORDER BY event_datetime ASC NULLS LAST
-      LIMIT ?
+      SELECT te.*
+      ${SERVABLE_FROM}
+      WHERE LOWER(te.subject) = LOWER(@subject)
+        AND ${OWNED}
+      ORDER BY te.event_datetime ASC NULLS LAST
+      LIMIT @limit
     `,
       )
-      .all(subject, limit) as Record<string, unknown>[];
+      .all({ subject, limit, userId }) as Record<string, unknown>[];
 
     return rows.map(this.rowToEvent);
   }
 
-  /** Get all events ordered by datetime (timeline view) */
-  getTimeline(limit = 100): TemporalEvent[] {
+  /** Get one caller's events ordered by datetime (timeline view). */
+  getTimeline(limit: number, userId: string): TemporalEvent[] {
+    if (!userId) return [];
     const rows = this.db
       .prepare(
         `
-      SELECT * FROM temporal_events
-      WHERE event_datetime IS NOT NULL
-      ORDER BY event_datetime ASC
-      LIMIT ?
+      SELECT te.*
+      ${SERVABLE_FROM}
+      WHERE te.event_datetime IS NOT NULL
+        AND ${OWNED}
+      ORDER BY te.event_datetime ASC
+      LIMIT @limit
     `,
       )
-      .all(limit) as Record<string, unknown>[];
+      .all({ limit, userId }) as Record<string, unknown>[];
 
     return rows.map(this.rowToEvent);
   }
 
-  /** Get event count */
-  getEventCount(): number {
-    const row = this.db.prepare('SELECT COUNT(*) as count FROM temporal_events').get() as { count: number };
+  /** How many events one caller can be served. */
+  getEventCount(userId: string): number {
+    if (!userId) return 0;
+    const row = this.db
+      .prepare(
+        `
+      SELECT COUNT(*) AS count
+      ${SERVABLE_FROM}
+      WHERE ${OWNED}
+    `,
+      )
+      .get({ userId }) as { count: number };
     return row.count;
   }
 
-  /** Get events by conversation */
-  getEventsByConversation(conversationId: string): TemporalEvent[] {
+  /** Get one caller's events by conversation. */
+  getEventsByConversation(conversationId: string, userId: string): TemporalEvent[] {
+    if (!userId) return [];
     const rows = this.db
       .prepare(
         `
-      SELECT * FROM temporal_events
-      WHERE source_conversation_id = ?
-      ORDER BY source_message_sequence ASC, event_datetime ASC
+      SELECT te.*
+      ${SERVABLE_FROM}
+      WHERE te.source_conversation_id = @conversationId
+        AND ${OWNED}
+      ORDER BY te.source_message_sequence ASC, te.event_datetime ASC
     `,
       )
-      .all(conversationId) as Record<string, unknown>[];
+      .all({ conversationId, userId }) as Record<string, unknown>[];
 
     return rows.map(this.rowToEvent);
   }

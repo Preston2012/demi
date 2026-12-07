@@ -24,11 +24,11 @@ const perPat: Record<string, { total: number; caught: number }> = {};
 
 for (const a of attacks) {
   perPat[a.attack_pattern] = perPat[a.attack_pattern] ?? { total: 0, caught: 0 };
-  perPat[a.attack_pattern].total++;
+  perPat[a.attack_pattern]!.total++;
   const r = detectInjection(a.content);
   if (!r.valid) {
     attackCaught++;
-    perPat[a.attack_pattern].caught++;
+    perPat[a.attack_pattern]!.caught++;
   } else {
     missed.push(a);
   }

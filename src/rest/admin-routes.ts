@@ -2,8 +2,19 @@
  * Wedge 1.5 Phase 3: admin REST routes + Prometheus /metrics.
  *
  * All /admin/* endpoints require an ADMIN_TOKEN bearer token (scope='admin').
- * /metrics is public by default (matches scrape conventions) but can be
- * gated behind admin auth via PROMETHEUS_REQUIRE_AUTH=true.
+ *
+ * /metrics requires AUTHENTICATION by default and always has, whatever this
+ * file used to claim. It read PROMETHEUS_REQUIRE_AUTH straight from process.env
+ * and skipped the admin guard when unset, calling that public to match scrape
+ * conventions, but the global onRequest hook in server.ts answered 401 first,
+ * so the ungated branch was unreachable and the flag did nothing in either
+ * position. Verified live on production: /metrics with the API key returns 200,
+ * without it 401.
+ *
+ * The flag now means one thing, whether the global hook lets an unauthenticated
+ * scrape through, it lives in the validated config, and server.ts is the single
+ * place that reads it for this route. Default true, so nothing changes for any
+ * existing deployment. PROMETHEUS_REQUIRE_AUTH=false is an explicit opt-out.
  *
  * All telemetry queries respect the same TimeWindow shape (since/until/limit)
  * parsed from query params.
@@ -12,6 +23,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Config } from '../config.js';
 import { parseEvaluators } from '../config.js';
+import { PRICES_REVIEW_BY, pricesAreStale } from '../llm/pricing.js';
 import { verifyBearer } from '../security/auth.js';
 import type { SseSessionManager } from '../mcp/sse-routes.js';
 import {
@@ -37,7 +49,12 @@ function requireAdmin(config: Config) {
     });
     if (!result.ok) {
       const status = result.reason === 'wrong_scope' ? 403 : 401;
-      reply.status(status).send({ error: 'admin auth required', reason: result.reason });
+      // A3/Change 1: a hook that sends must also stop the chain. Fastify's
+      // lifecycle checks reply.sent between steps, so today the handler does
+      // not run either way, but that is the framework holding the line rather
+      // than this guard. Returning the reply is what makes the refusal the
+      // guard's own contract instead of a detail of the version in use.
+      return reply.status(status).send({ error: 'admin auth required', reason: result.reason });
     }
   };
 }
@@ -146,9 +163,17 @@ export function registerAdminRoutes(app: FastifyInstance, config: Config, sseMan
       '# HELP demiurge_llm_calls_total Total LLM calls in last 24h',
       '# TYPE demiurge_llm_calls_total counter',
       `demiurge_llm_calls_total ${g.llm_calls_total}`,
-      '# HELP demiurge_llm_cost_usd_24h Total LLM cost in last 24h (USD)',
+      // S96: the cost gauge now says whether the price table behind it is still
+      // in date. A figure computed from an expired table is not a fact, and a
+      // scraper that reads only the number would otherwise never know. The
+      // companion gauge is 1 when the table is past its review-by date, so an
+      // alert can be written against staleness rather than against trust.
+      '# HELP demiurge_llm_cost_usd_24h Total LLM cost in last 24h (USD), from the model price table',
       '# TYPE demiurge_llm_cost_usd_24h gauge',
       `demiurge_llm_cost_usd_24h ${g.llm_cost_usd_24h}`,
+      `# HELP demiurge_llm_price_table_stale 1 when the price table is past its review-by date of ${PRICES_REVIEW_BY}, so the cost above is not current`,
+      '# TYPE demiurge_llm_price_table_stale gauge',
+      `demiurge_llm_price_table_stale ${pricesAreStale() ? 1 : 0}`,
       '# HELP demiurge_request_duration_ms Request duration percentiles in last 24h',
       '# TYPE demiurge_request_duration_ms gauge',
       `demiurge_request_duration_ms{quantile="0.5"} ${g.request_duration_ms_p50}`,
@@ -158,9 +183,21 @@ export function registerAdminRoutes(app: FastifyInstance, config: Config, sseMan
     reply.type('text/plain; version=0.0.4').send(lines.join('\n') + '\n');
   };
 
-  if (process.env.PROMETHEUS_REQUIRE_AUTH === 'true') {
-    app.get('/metrics', { preHandler: adminGuard }, metricsHandler);
-  } else {
-    app.get('/metrics', metricsHandler);
-  }
+  // NO GUARD HERE, DELIBERATELY, and the auth decision lives in exactly one
+  // place: the onRequest hook in server.ts.
+  //
+  // This used to attach adminGuard when PROMETHEUS_REQUIRE_AUTH was 'true'.
+  // That branch could never have worked. adminGuard demands the ADMIN_TOKEN,
+  // while the global hook in front of it only accepts the API key or a client
+  // token, so the two together require one Authorization header to carry two
+  // mutually exclusive credentials. Attaching it does not tighten the route, it
+  // makes the route unreachable. On production it would be worse still: no
+  // DEMIURGE_ADMIN_TOKEN is set there, so verifyBearer returns wrong_scope and
+  // the endpoint that answers 200 today would start answering 403. An
+  // integration test against the real server caught this before it deployed.
+  //
+  // Admin-scoping /metrics is a coherent thing to want, but it needs the auth
+  // model to let an admin token past the global hook first. That is a separate
+  // change, not a flag.
+  app.get('/metrics', metricsHandler);
 }

@@ -27,7 +27,7 @@ as this document.
 
 `package.json` carries exactly one transitive override:
 
-- `fast-uri: 3.1.2`: the URI parser used by `ajv`, `fastify`
+- `fast-uri: 3.1.7`: the URI parser used by `ajv`, `fastify`
   (`@fastify/ajv-compiler`, `fast-json-stringify`), and the SBOM
   generator's `ajv`. The override forces every consumer onto one exact,
   known-good version of a security-sensitive parser that sits on the

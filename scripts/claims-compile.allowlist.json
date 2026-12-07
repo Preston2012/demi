@@ -3,5 +3,13 @@
     "purpose": "WC-5 claims-compile allowlist. Golden-config env pins that are intentionally set but not read directly by a process.env.<KEY> / config-schema reader go here, each with a one-line reason. The default is EMPTY: a pin that no production reader consumes should be removed from golden-config.json, not allowlisted. Use this only for genuinely indirect cases (e.g. a value consumed by a shell entrypoint or a downstream library), and state why.",
     "rule": "Adding an entry here is a reviewed exception, not a routine escape. If you find yourself adding many, the golden-config has dead pins."
   },
-  "allow": {}
+  "allow": {
+    "DEMIURGE_SPEND_CAP_ANTHROPIC": "read through a computed lookup, process.env[CAP_VAR[provider]] in src/llm/spend-ledger.ts capFor(), so no literal process.env.KEY exists for the scanner to find. S119.",
+    "DEMIURGE_SPEND_CAP_OPENAI": "read through a computed lookup, process.env[CAP_VAR[provider]] in src/llm/spend-ledger.ts capFor(), so no literal process.env.KEY exists for the scanner to find. Pinned at S293 on Preston's ruling of 25 USD a month.",
+    "DEMIURGE_SPEND_CAP_GOOGLE": "read through a computed lookup, process.env[CAP_VAR[provider]] in src/llm/spend-ledger.ts capFor(), so no literal process.env.KEY exists for the scanner to find. Pinned at S293 on Preston's ruling of 25 USD a month.",
+    "DEMIURGE_SPEND_CAP_XAI": "read through a computed lookup, process.env[CAP_VAR[provider]] in src/llm/spend-ledger.ts capFor(), so no literal process.env.KEY exists for the scanner to find. Pinned at S293 on Preston's ruling of 25 USD a month.",
+    "DEMIURGE_SPEND_CAP_MISTRAL": "read through a computed lookup, process.env[CAP_VAR[provider]] in src/llm/spend-ledger.ts capFor(), so no literal process.env.KEY exists for the scanner to find. Pinned at S293 on Preston's ruling of 25 USD a month.",
+    "DEMIURGE_SPEND_CAP_DEEPSEEK": "read through a computed lookup, process.env[CAP_VAR[provider]] in src/llm/spend-ledger.ts capFor(), so no literal process.env.KEY exists for the scanner to find. Pinned at S293 on Preston's ruling of 25 USD a month.",
+    "DEMIURGE_ALLOW_CONTENT_CAPTURE": "read through a computed lookup, process.env[CONTENT_CAPTURE_OVERRIDE_FLAG] in src/config/content-capture.ts, whose constant names this variable, so no literal process.env.KEY exists. Pinned off at S293."
+  }
 }

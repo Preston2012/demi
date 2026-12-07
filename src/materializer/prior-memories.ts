@@ -17,6 +17,12 @@
  *   - Cap K at 5 memories
  *   - 50ms hard timeout, swallow on miss (return empty)
  *   - Scope by user_id + subject (exact match) + deleted_at IS NULL
+ *   - Approved rows only (PH-02 Wall, F28). These claims are written into
+ *     the prompt that judges the next write on the same subject. Without
+ *     the trust predicate a quarantined or rejected claim, which is outside
+ *     content nobody approved, sat in that prompt and could steer the
+ *     verdict on later writes. The row type carries no trust field on
+ *     purpose (below), so the filter has to be in the statement.
  *   - Order by valid_from DESC NULLS LAST so most-recent context wins
  *   - Index used: idx_memories_user_subject (user_id, subject) WHERE deleted_at IS NULL
  *
@@ -38,6 +44,7 @@
 
 import type Database from 'better-sqlite3-multiple-ciphers';
 
+import { trustedMemoryReadPredicate } from '../repository/read-eligibility.js';
 import { recordError } from '../telemetry/index.js';
 
 /** Single prior-memory result row. Minimal projection, only what the
@@ -134,6 +141,7 @@ export async function fetchPriorMemoriesForSubject(
         WHERE user_id = ?
           AND subject = ?
           AND deleted_at IS NULL
+          AND ${trustedMemoryReadPredicate()}
         ORDER BY COALESCE(valid_from, '0000') DESC, created_at DESC
         LIMIT ?
       `);

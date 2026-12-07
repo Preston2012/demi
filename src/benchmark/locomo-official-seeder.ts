@@ -115,7 +115,7 @@ export async function seedConversationViaIngest(
     }
 
     const dateRaw = typeof rawConv[dateKey] === 'string' ? (rawConv[dateKey] as string) : undefined;
-    const asserted_at = parseLocomoTimestamp(dateRaw);
+    const asserted_at = parseLocomoTimestampIso(dateRaw);
 
     try {
       const result = await dispatch.ingest(sessionText, {
@@ -155,23 +155,34 @@ export async function seedConversationViaIngest(
 // =====================================================================
 
 /**
- * Parse LOCOMO's human-readable timestamp format ("1:36 pm on 3 July, 2023")
- * into an ISO 8601 string. Returns undefined for missing or unparseable input.
+ * Parse LOCOMO's human-readable timestamp ("1:36 pm on 3 July, 2023") to epoch
+ * milliseconds, or null when it is missing or unparseable.
  *
- * Mirrors scripts/benchmark-locomo-official.ts:parseLocomoTimestamp so seeder
- * + runner agree on what's a valid LOCOMO timestamp. Bug fixed S64: previous
- * impl used `new Date(fact.timestamp)` directly, which rejects every LOCOMO
- * timestamp because JS Date can't parse "X pm on Y, Z". Result: validFrom
- * was undefined on every seeded LOCOMO fact for every prior bench run,
- * silently breaking temporal reasoning at retrieval/answer time.
+ * The dataset writes a clock time, the word "on", then the date, and JS Date
+ * cannot parse the whole string, so the part before " on " is dropped. Bug
+ * fixed S64: an earlier version passed the raw string to Date, which rejects
+ * every LOCOMO timestamp, so validFrom was undefined on every seeded fact for
+ * every prior bench run and temporal reasoning had nothing to reason with.
+ *
+ * S103: this is now the only implementation. The seeder and the runner each
+ * carried one, differing only in return type, and the seeder's comment named
+ * the other as a mirror rather than removing it. The M2 structural replay
+ * needed the identical parse, because this value is the nowIso anchor every
+ * LOCOMO run is scored under, and a second copy is a second anchor the day one
+ * of them is edited (I-413).
  */
-function parseLocomoTimestamp(ts: string | undefined): string | undefined {
-  if (!ts) return undefined;
+export function parseLocomoTimestampMs(ts: string | undefined): number | null {
+  if (!ts) return null;
   const onIdx = ts.toLowerCase().indexOf(' on ');
   const datePart = onIdx >= 0 ? ts.slice(onIdx + 4) : ts;
   const ms = new Date(datePart).getTime();
-  if (Number.isNaN(ms)) return undefined;
-  return new Date(ms).toISOString();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** The same parse, rendered as ISO 8601, which is what a seeded fact stores. */
+export function parseLocomoTimestampIso(ts: string | undefined): string | undefined {
+  const ms = parseLocomoTimestampMs(ts);
+  return ms === null ? undefined : new Date(ms).toISOString();
 }
 
 /**

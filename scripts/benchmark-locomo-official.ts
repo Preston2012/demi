@@ -22,7 +22,12 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 
 // S59A: bench-env preamble, sets deterministic defaults regardless of .env
-import { ensureBenchEnv, auditBenchEnv } from '../src/benchmark/lib/bench-env.js';
+// S95: auditBenchEnv is not imported here. It is not dead: scripts/pre-bench-gate.sh
+// runs it through scripts/audit-bench-env.ts in a FRESH process, on purpose, so the
+// audit sees the launcher's resolved env rather than an env this file already fixed
+// up by calling ensureBenchEnv. Importing it here only ever looked like a gate.
+import { ensureBenchEnv } from '../src/benchmark/lib/bench-env.js';
+import { parseLocomoTimestampMs } from '../src/benchmark/locomo-official-seeder.js';
 import { initBenchTelemetry } from '../src/benchmark/lib/bench-telemetry.js';
 import { maybeStoneForMaterializer } from '../src/benchmark/lib/stone-wiring.js';
 // Wedge 1.5 Phase 2 fix-up: arm telemetry when TELEMETRY_ENABLED=true.
@@ -33,7 +38,11 @@ import { withTrace } from '../src/telemetry/index.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 import { callJudgeCached } from '../src/benchmark/judge-cache.js';
+import { totals as spendTotals, summary as spendSummary } from '../src/llm/spend-ledger.js';
 import { computeManifest, manifestedFilename, AdapterMode } from '../src/benchmark/lib/manifest.js';
+import { onByDefault } from '../src/config/flag-defaults.js';
+import { captureRetrieval, emptyCapture } from '../src/benchmark/lib/retrieval-capture.js';
+import { assertPreBenchGate } from '../src/benchmark/lib/pre-bench-gate.js';
 
 interface LocomoQA {
   question: string;
@@ -59,10 +68,18 @@ interface QuestionResult {
   answer_model: string;
   query_type: string;
   llm_judge_correct: boolean;
+  /** S94: answer-time confidence from dispatch.answer(). Recorded, never acted
+   *  on here: the bench measures the signal, it does not gate on it. */
+  confidence?: number;
+  confidenceSource?: string;
   f1_score: number;
   retrieval_time_ms: number;
   total_time_ms: number;
+  /** S108/W1: what was retrieved and on what score. One definition, three runners. */
   memories_injected: number;
+  top_retrieval_score: number | null;
+  candidates_evaluated: number;
+  injected: Array<{ id: string; score: number; chars: number }>;
 }
 
 /**
@@ -71,14 +88,12 @@ interface QuestionResult {
  * " on " and feed the remainder to Date, "8 May, 2023" parses cleanly.
  * Returns ms since epoch or null on failure. Brain #2044.
  */
-function parseLocomoTimestamp(ts: string): number | null {
-  const onIdx = ts.toLowerCase().indexOf(' on ');
-  const datePart = onIdx >= 0 ? ts.slice(onIdx + 4) : ts;
-  const ms = new Date(datePart).getTime();
-  return Number.isNaN(ms) ? null : ms;
-}
 
 async function main() {
+  // R3 door: this is a paid run whose result becomes the archive every later
+  // number is judged against. The gate is here and not in the launchers because
+  // the runner is the one place every entry point arrives at.
+  assertPreBenchGate('locomo');
   // S59A: lock bench-mode env BEFORE anything else reads process.env.
   // Sets TEST_MODE=true, ANSWER_ROUTING=false (LOCOMO iter-mode #2015),
   // STONE_*=false, etc. Overrides whatever .env or shell set.
@@ -135,8 +150,9 @@ async function main() {
   // --routed opts in (publish-time runs); --no-route forces off explicitly.
   const routedMode = args.includes('--routed');
   const noRouteMode = args.includes('--no-route');
-  // S67 LOCKDOWN: ingest is the only path. Const, not a flag.
-  const ingestMode = true;
+  // S67 LOCKDOWN: ingest is the only path. There is no flag and no variable,
+  // because a const nothing reads is not a lockdown, it is a comment with a
+  // type error hiding behind an ungated directory.
   // S65 council reconciliation: dedup runs on every bench. The flag-coupling
   // that let TEST_MODE silently disable dedup is gone. Dedup-skip now requires
   // explicit BENCH_SKIP_DEDUP='true' on the profile; LOCOMO never sets it.
@@ -275,7 +291,7 @@ async function main() {
     // Fresh isolated repo per conversation
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString()); // Unlock circuit breaker for fresh benchmark DBs
+    await repo.setMetadata('last_activity', new Date().toISOString()); // Clear the circuit breaker for fresh benchmark DBs
     const stone = maybeStoneForMaterializer(repo);
     const dispatch = createCoreDispatch(repo, config, stone);
 
@@ -362,7 +378,7 @@ async function main() {
       if (!key.endsWith('_date_time')) continue;
       const raw = convDict[key];
       if (typeof raw !== 'string') continue;
-      const ms = parseLocomoTimestamp(raw);
+      const ms = parseLocomoTimestampMs(raw);
       if (ms !== null) sessionTimes.push(ms);
     }
     let convNowIso: string | undefined = undefined;
@@ -395,11 +411,18 @@ async function main() {
             question: qa.question,
             expected_answer: '(adversarial - excluded)',
             predicted_answer: '(skipped)',
+            // S95: empty, not absent. No model answered this row and none was
+            // asked to, so the provenance is recorded as blank rather than
+            // left off the shape entirely. Nothing under scripts/ was type
+            // checked, so the two paths that omit these fields never failed a
+            // build. Category 5 rows are excluded from scoring anyway.
+            answer_model: '',
+            query_type: '',
             llm_judge_correct: false,
             f1_score: 0,
             retrieval_time_ms: 0,
             total_time_ms: 0,
-            memories_injected: 0,
+            ...emptyCapture(),
           });
           continue;
         }
@@ -474,14 +497,19 @@ Does the system response correctly answer the question? Accept paraphrases, syno
           answer_model: activeModel,
           query_type: queryType,
           llm_judge_correct: llmCorrect,
+          confidence: result.confidence,
+          confidenceSource: result.confidenceSource,
           f1_score: f1,
           retrieval_time_ms: retrievalTimeMs,
           total_time_ms: totalTimeMs,
-          memories_injected: searchResult.payload.memories.length,
+          ...captureRetrieval(searchResult),
         };
 
-        // S25: Gold-evidence instrumentation (log all injected memory claims)
-        if (process.env.GOLD_EVIDENCE_LOG === 'true') {
+        // S25: full injected claim text. S108: the default flipped from off to
+        // ON. It sat opt-in for months and was never once switched on, so the
+        // mechanism existed and produced nothing. Set GOLD_EVIDENCE_LOG=false to
+        // opt out deliberately.
+        if (onByDefault(process.env.GOLD_EVIDENCE_LOG)) {
           resultEntry.injected_claims = searchResult.payload.memories.map((m: { claim: string; subject?: string }) => ({
             claim: m.claim,
             subject: m.subject,
@@ -518,11 +546,17 @@ Does the system response correctly answer the question? Accept paraphrases, syno
           question: qa.question,
           expected_answer: qa.answer ?? 'N/A',
           predicted_answer: '',
+          // S95: the throwing path. activeModel and queryType are bound inside
+          // the try above, so neither is in scope here, and a row that reached
+          // no model records blank provenance rather than borrowing the
+          // configured one it never actually used.
+          answer_model: '',
+          query_type: '',
           llm_judge_correct: false,
           f1_score: 0,
           retrieval_time_ms: 0,
           total_time_ms: performance.now() - totalStart,
-          memories_injected: 0,
+          ...emptyCapture(),
         });
       }
     }
@@ -580,7 +614,13 @@ Does the system response correctly answer the question? Accept paraphrases, syno
       vectorWeight: config.vectorWeight,
       freshnessHalfLifeDays: config.freshnessHalfLifeDays,
       candidateOverfetchMultiplier: config.candidateOverfetchMultiplier,
-      hybridFusionMode: process.env.HYBRID_FUSION_MODE ?? 'linear',
+      // S102: was `process.env.HYBRID_FUSION_MODE ?? 'linear'`, the only field
+      // in this block that read the env instead of the resolved config. The
+      // engine's default is and always was 'additive', so every LOCOMO artefact
+      // written with the variable unset recorded a fusion mode the run did not
+      // use. The 2026-08-21 run did NOT use linear fusion; its own config block
+      // said so and was wrong.
+      hybridFusionMode: config.hybridFusionMode,
       weightProfileSource: 'per-query-type',
       answerModel,
       judgeModel,
@@ -601,6 +641,29 @@ Does the system response correctly answer the question? Accept paraphrases, syno
       meanF1,
       meanRetrievalMs: meanRetrieval,
       meanTotalMs: meanTotal,
+      // W0/S108: the token receipt. Read from the spend ledger, which recorded
+      // every call as it completed, rather than counted a second time here.
+      // Two counts of the same calls would eventually disagree about one of
+      // them and there would be no way to say which was right.
+      //
+      // `unpricedCalls` is separate on purpose. A model with no price entry
+      // returns null from costUsd, never 0, so an unknown cost stays unknown
+      // instead of being averaged in as free. A run with unpriced calls has a
+      // cost figure that is a FLOOR, and the field is what says so.
+      //
+      // This is the number the W0 falsifier compares against the provider
+      // dashboard. A disagreement over five percent condemns the ledger, not
+      // the run, and until this field existed the comparison could not be made
+      // at all: no LOCOMO artefact has ever recorded what its run cost.
+      tokens: {
+        calls: spendTotals().calls,
+        tokensIn: spendTotals().tokensIn,
+        tokensOut: spendTotals().tokensOut,
+        costUsd: spendTotals().costUsd,
+        unpricedCalls: spendTotals().unpricedCalls,
+        ledgerLoadedFrom: spendTotals().ledgerLoadedFrom,
+        byProvider: spendSummary(),
+      },
     },
     results: allResults,
   };
@@ -609,7 +672,11 @@ Does the system response correctly answer the question? Accept paraphrases, syno
   console.log(`\nReport: ${reportPath}`);
 
   // S25: Gold-evidence instrumentation, separate file with injected claims
-  if (process.env.GOLD_EVIDENCE_LOG === 'true') {
+  // S108: the SECOND GOLD_EVIDENCE_LOG site. The first patch flipped the
+  // per-row capture and left this writer opt-in, so the rows would carry
+  // injected claims and the evidence file would still never be written.
+  // check-recording-armed.mjs found it; I did not.
+  if (onByDefault(process.env.GOLD_EVIDENCE_LOG)) {
     const evidencePath = reportPath.replace('.json', '-evidence.json');
     const evidenceData = allResults
       .filter((r: any) => r.injected_claims)

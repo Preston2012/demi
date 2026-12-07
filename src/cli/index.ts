@@ -7,8 +7,9 @@
  */
 
 import { loadConfig } from '../config.js';
+import { makeKeySource, resolveStoreKey } from '../security/vault/store-key.js';
 import { initStorage } from '../telemetry/index.js';
-import { runTelemetryCommand, type CliFlags } from './telemetry-commands.js';
+import { runTelemetryCommand, runTelemetryExport, type CliFlags } from './telemetry-commands.js';
 
 interface ParsedArgs {
   command?: string;
@@ -75,6 +76,7 @@ Telemetry subcommands:
   show-cache-rates   Cache hit/miss rates by cache name
   show-rate-limits   Per-user rate limit summary
   prune-old          Delete events older than --days N
+  export             Copy the live store under the store key to --out PATH
   verify-encryption  (stub) Verify encryption-at-rest
   verify-audit-chain Verify audit log integrity (epoch-aware)
 
@@ -94,6 +96,19 @@ async function main(): Promise<number> {
   }
 
   const config = loadConfig();
+  // S324: the store key the engine itself would resolve, vault included.
+  config.dbEncryptionKey = resolveStoreKey(
+    config,
+    config.vaultEnabled ? makeKeySource(config.vaultKeySource, config.vaultKeyDir) : null,
+  );
+
+  // S324: the export reads the live store as it is. It runs before
+  // initStorage, which would open the store as a writer, run migrations, and
+  // create an empty store where none exists.
+  if (parsed.command === 'telemetry' && parsed.subcommand === 'export') {
+    return runTelemetryExport(parsed.flags, config);
+  }
+
   initStorage({
     dbPath: config.telemetryDbPath,
     dbEncryptionKey: config.dbEncryptionKey,

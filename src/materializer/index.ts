@@ -105,10 +105,11 @@ function readWindowRawText(conversationId: string, seqStart: number, seqEnd: num
  *
  * Flow on hit: load row -> touchMaterialization fire-and-forget -> return.
  *
- * Adjudicator throw -> recordError(materializer.adjudicator_throw), fall
- * through to accept with policy='fallback'. Availability over gating;
- * downstream addMemory validators still run. W4 should remove the
- * fallback once the calibrated adjudicator is stable.
+ * Adjudicator throw -> recordError(materializer.adjudicator_throw) and
+ * a reject with policy='fallback' (A9). An unparseable teacher reply used
+ * to be accepted unjudged, so text built to defeat the adjudicator skipped
+ * it. The fallback is not cached: the raw window stays in STONE and the
+ * next call adjudicates it afresh.
  */
 export async function materialize(opts: MaterializeOpts): Promise<MaterializedProjection> {
   const policyId = opts.policyId ?? 'default';
@@ -123,6 +124,7 @@ export async function materialize(opts: MaterializeOpts): Promise<MaterializedPr
     seqEnd: opts.stoneWindow.seqEnd,
     policyId,
     asOf: opts.asOf,
+    userId: opts.userId,
   });
 
   const policy = loadPolicy(db(), policyId);
@@ -247,6 +249,7 @@ export async function materialize(opts: MaterializeOpts): Promise<MaterializedPr
       }
 
       let adjudication: AdjudicationResult;
+      let adjudicatorFailed = false;
       try {
         adjudication = await adjudicator({
           rawText,
@@ -262,8 +265,10 @@ export async function materialize(opts: MaterializeOpts): Promise<MaterializedPr
           message: err instanceof Error ? err.message : String(err),
           tags: { policy_id: policyId, source: 'materializer' },
         });
+        // A9: a failed adjudication is not a verdict. Reject and do not cache it.
+        adjudicatorFailed = true;
         adjudication = {
-          decision: 'accept',
+          decision: 'reject',
           policy: FALLBACK_POLICY_LABEL,
           score: null,
           reason_codes: ['adjudicator_throw'],
@@ -288,16 +293,18 @@ export async function materialize(opts: MaterializeOpts): Promise<MaterializedPr
       });
 
       try {
-        insertMaterialization(db(), {
-          cacheKey,
-          policyId,
-          conversationId: opts.conversationId,
-          stoneWindowStart: opts.stoneWindow.seqStart,
-          stoneWindowEnd: opts.stoneWindow.seqEnd,
-          asofAnchor: truncateToMinute(opts.asOf),
-          assertions,
-          adjudicationState: adjudication,
-        });
+        if (!adjudicatorFailed) {
+          insertMaterialization(db(), {
+            cacheKey,
+            policyId,
+            conversationId: opts.conversationId,
+            stoneWindowStart: opts.stoneWindow.seqStart,
+            stoneWindowEnd: opts.stoneWindow.seqEnd,
+            asofAnchor: truncateToMinute(opts.asOf),
+            assertions,
+            adjudicationState: adjudication,
+          });
+        }
       } catch (err) {
         recordError({
           error_type: 'materializer.cache_write_fail',

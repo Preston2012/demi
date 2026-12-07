@@ -21,6 +21,8 @@ export const AuditAction = {
   UNFROZEN: 'unfrozen',
   MOVED_TO_COLD: 'moved-to-cold',
   RESURRECTED: 'resurrected',
+  ARCHIVED: 'archived',
+  UNARCHIVED: 'unarchived',
   HUB_CREATED: 'hub-created',
   HUB_LINKED: 'hub-linked',
   HUB_UNLINKED: 'hub-unlinked',
@@ -86,6 +88,8 @@ export const AuditActionSchema = z.enum([
   AuditAction.UNFROZEN,
   AuditAction.MOVED_TO_COLD,
   AuditAction.RESURRECTED,
+  AuditAction.ARCHIVED,
+  AuditAction.UNARCHIVED,
   AuditAction.HUB_CREATED,
   AuditAction.HUB_LINKED,
   AuditAction.HUB_UNLINKED,
@@ -120,6 +124,11 @@ export const AuditEntrySchema = z.object({
   previousHash: z.string().nullable(),
   hash: z.string(),
   timestamp: OffsetDateTimeSchema,
+  // F-013 cutover: the SQLite rowid the row was written at, carried so the
+  // verifier can tell a row written before the v2 hash cutover from one
+  // written after it. Optional because snapshots and hand-built chains have
+  // no rowid, and absence means the scheme check has nothing to rule on.
+  rowid: z.number().int().optional(),
 });
 
 export type AuditEntry = z.infer<typeof AuditEntrySchema>;

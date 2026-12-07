@@ -26,6 +26,7 @@ import { execSync } from 'node:child_process';
 import { callLLM } from '../../llm-caller.js';
 import { callJudgeCached } from '../../judge-cache.js';
 import { maybeStoneForMaterializer } from '../../lib/stone-wiring.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
 
 interface DialSimSession {
   date_iso: string;
@@ -71,6 +72,10 @@ interface DialSimResult {
   expected: string;
   predicted: string;
   judge_correct: boolean;
+  /** S94: answer-time confidence from dispatch.answer(). Recorded, never acted
+   *  on here: the bench measures the signal, it does not gate on it. */
+  confidence?: number;
+  confidenceSource?: string;
   timed_out: boolean;
   retrieved_count: number;
   context_text_len: number;
@@ -410,8 +415,6 @@ async function main(): Promise<void> {
         );
       }
 
-      await repo.setMetadata('last_activity', new Date(`${q.asked_at}T23:59:59Z`).toISOString());
-
       // Run query under time budget
       const totalStart = performance.now();
       let predicted = '';
@@ -419,16 +422,35 @@ async function main(): Promise<void> {
       let context_text_len = 0;
       let retrieval_ms = 0;
       let timed_out = false;
+      let confidence: number | undefined;
+      let confidenceSource: string | undefined;
       let error: string | undefined;
 
       const queryPromise = (async () => {
         const tStart = performance.now();
-        const search = await dispatch.search(q.question, maxRules);
+        const search = await dispatch.search(q.question, maxRules, undefined, BENCH_PRINCIPAL);
         retrieval_ms = performance.now() - tStart;
         retrieved_count = (search as any).raw?.candidates?.length ?? 0;
         context_text_len = search.contextText?.length ?? 0;
 
         const userPrompt = makeAnswerUser(q.asker, q.asked_at, search.contextText ?? '', q.question);
+        // S94: capture answer-time confidence without changing the prompt.
+        // callLLMWithConfidence sends the identical system prompt on a model
+        // that exposes logprobs and only asks for logprobs alongside; anything
+        // else keeps the plain call and records nothing, so the scorecard
+        // reports it as uncovered rather than the bench inventing a number.
+        // Nothing here refuses or drops a row.
+        const { callLLMWithConfidence, supportsLogprobs } = await import('../../llm-caller.js');
+        if (supportsLogprobs(answerModel)) {
+          const rich = await callLLMWithConfidence(answerModel, ANSWER_SYSTEM, userPrompt, 100, 0, {
+            cacheKey: 'demiurge:dialsim:answer:v1',
+            query: q.question,
+            retrievedFactCount: retrieved_count,
+          });
+          confidence = rich.confidence;
+          confidenceSource = rich.source;
+          return rich.text;
+        }
         return await callLLM(answerModel, ANSWER_SYSTEM, userPrompt, 100, 0, {
           cacheKey: 'demiurge:dialsim:answer:v1',
         });
@@ -476,6 +498,8 @@ async function main(): Promise<void> {
         expected: q.expected,
         predicted,
         judge_correct,
+        confidence,
+        confidenceSource,
         timed_out,
         retrieved_count,
         context_text_len,

@@ -35,7 +35,8 @@
  * Test isolation: pass `dbPath: ':memory:'` to construct an isolated cache.
  */
 
-import Database from 'better-sqlite3-multiple-ciphers';
+import type Database from 'better-sqlite3-multiple-ciphers';
+import { openCipherDb } from '../db/cipher-open.js';
 import { mkdirSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -192,12 +193,9 @@ export class CacheStore {
       const dir = dirname(dbPath);
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     }
-    this.db = new Database(dbPath);
-    // W4.5: SQLCipher pragmas BEFORE any other pragma or DDL.
-    if (opts.dbEncryptionKey && !opts.inMemory) {
-      this.db.pragma(`key = "x'${opts.dbEncryptionKey}'"`);
-      this.db.pragma('cipher_compatibility = 4');
-    }
+    // W4.5: SQLCipher pragmas BEFORE any other pragma or DDL. S102: that
+    // ordering now lives once, in openCipherDb.
+    this.db = openCipherDb(dbPath, { key: opts.inMemory ? undefined : opts.dbEncryptionKey });
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
     if (!opts.skipSchema) {
@@ -297,8 +295,7 @@ export class CacheStore {
   getJudgeResult(judgeModel: string, system: string, userPrompt: string, predicted: string): JudgeCacheEntry | null {
     const key = CacheStore.judgeKey(judgeModel, system, userPrompt, predicted);
     const row = this.getJudge.get({ key }) as
-      | { verdict: string; judge_model: string; cost_usd: number; cached_at: string }
-      | undefined;
+      { verdict: string; judge_model: string; cost_usd: number; cached_at: string } | undefined;
     recordCacheEvent({
       cache_name: 'judge',
       event: row ? 'hit' : 'miss',
@@ -339,8 +336,7 @@ export class CacheStore {
   getEmbedding(text: string, modelVersion: string): { vector: number[]; cachedAt: string } | null {
     const key = CacheStore.embeddingKey(text, modelVersion);
     const row = this.getEmb.get({ key }) as
-      | { vector: Buffer; dim: number; model_version: string; cached_at: string }
-      | undefined;
+      { vector: Buffer; dim: number; model_version: string; cached_at: string } | undefined;
     recordCacheEvent({
       cache_name: 'embedding',
       event: row ? 'hit' : 'miss',
@@ -378,8 +374,7 @@ export class CacheStore {
   getEpisodeTitle(subject: string, claims: string[], episodeModel: string): EpisodeTitleCacheEntry | null {
     const key = CacheStore.episodeTitleKey(subject, claims, episodeModel);
     const row = this.getEpTitle.get({ key }) as
-      | { title: string; summary: string; episode_model: string; cost_usd: number; cached_at: string }
-      | undefined;
+      { title: string; summary: string; episode_model: string; cost_usd: number; cached_at: string } | undefined;
     recordCacheEvent({
       cache_name: 'episode_title',
       event: row ? 'hit' : 'miss',
@@ -393,6 +388,12 @@ export class CacheStore {
       costUsd: row.cost_usd,
       cachedAt: row.cached_at,
     };
+  }
+
+  /** T-605: forget one entry, so a removed memory's text is not left at rest here. Returns rows removed. */
+  deleteEpisodeTitle(subject: string, claims: string[], episodeModel: string): number {
+    const key = CacheStore.episodeTitleKey(subject, claims, episodeModel);
+    return Number(this.db.prepare('DELETE FROM episode_title_cache WHERE cache_key = ?').run(key).changes ?? 0);
   }
 
   putEpisodeTitle(
@@ -543,6 +544,67 @@ export class CacheStore {
 let _shared: CacheStore | null = null;
 
 /**
+ * B6: the store key boot resolved, handed over explicitly. `null` means boot
+ * never called configureSharedCache (a script, a bench runner, a test), and
+ * the cache falls back to DEMIURGE_DB_KEY in the environment as it always did.
+ *
+ * Before B6 the environment was the ONLY source. Boot resolves the store key
+ * from the vault into config.dbEncryptionKey when VAULT_DB_ENCRYPTION_ENABLED
+ * is on, and nothing told the cache, so a vault-keyed deployment kept an
+ * encrypted memory store beside a plaintext cache of the claims extracted from
+ * its users' conversations and the episode titles written from them.
+ */
+let _configuredKey: string | null = null;
+
+/**
+ * Hand the resolved store key to the shared cache. Called by boot before
+ * anything reaches the cache. An empty call clears it, for tests.
+ */
+export function configureSharedCache(opts: { dbEncryptionKey?: string | undefined }): void {
+  _configuredKey = opts.dbEncryptionKey ? opts.dbEncryptionKey : null;
+}
+
+/** Where the shared cache lives. */
+export function sharedCachePath(): string {
+  return process.env.DEMIURGE_CACHE_DB || DEFAULT_PATH;
+}
+
+/** The key the shared cache opens under: boot's, else the environment's. */
+function sharedCacheKey(): string | undefined {
+  if (_configuredKey !== null) return _configuredKey;
+  return process.env.DEMIURGE_DB_KEY && process.env.DEMIURGE_DB_KEY.length > 0
+    ? process.env.DEMIURGE_DB_KEY
+    : undefined;
+}
+
+/**
+ * True when the file exists and starts with the plaintext SQLite header. An
+ * encrypted store's first page is ciphertext, so the header is the cheapest
+ * honest test of which one is on disk.
+ */
+export function isPlaintextSqliteFile(path: string): boolean {
+  if (path === ':memory:' || !existsSync(path)) return false;
+  try {
+    const fd = openSync(path, 'r');
+    const header = Buffer.alloc(16);
+    const n = readSync(fd, header, 0, 16, 0);
+    closeSync(fd);
+    return n >= 15 && header.toString('utf8').startsWith('SQLite format 3');
+  } catch {
+    return false;
+  }
+}
+
+/** The refusal, worded once for the cache and for boot. Never carries the key. */
+export function plaintextSidecarMessage(what: string, path: string): string {
+  return (
+    `${what} at ${path} is plaintext while the memory store is encrypted, so the text it holds sits ` +
+    `outside the boundary the store key draws. Either convert it with scripts/migrate-to-sqlcipher.ts, ` +
+    `which writes a new encrypted file to move over the original, or remove the file and let it rebuild.`
+  );
+}
+
+/**
  * Get or initialize the shared CacheStore instance. Most call sites should
  * use this rather than constructing their own. The singleton respects
  * `DEMIURGE_CACHE_DB` env var for path override; tests that need isolation
@@ -550,29 +612,23 @@ let _shared: CacheStore | null = null;
  */
 export function getSharedCache(): CacheStore {
   if (!_shared) {
-    const path = process.env.DEMIURGE_CACHE_DB || DEFAULT_PATH;
-    // W4.5: when the engine's DB key is set (via vault KeySource or the S50
-    // env path), apply the same key to the cache DB. Read the env directly
-    // here because `config` is not visible to this module and the cache is
-    // lazily constructed on first reference.
-    let dbEncryptionKey =
-      process.env.DEMIURGE_DB_KEY && process.env.DEMIURGE_DB_KEY.length > 0 ? process.env.DEMIURGE_DB_KEY : undefined;
+    const path = sharedCachePath();
+    let dbEncryptionKey = sharedCacheKey();
     // S78 #3124: applying a SQLCipher key to a plaintext cache throws
     // SQLITE_NOTADB and kills bench runs at cache-warm. If an existing cache
     // file carries the plaintext "SQLite format 3" header, do not apply the
     // key (open it plaintext). New or actually-encrypted caches still get it.
-    if (dbEncryptionKey && path !== ':memory:' && existsSync(path)) {
-      try {
-        const fd = openSync(path, 'r');
-        const header = Buffer.alloc(16);
-        readSync(fd, header, 0, 16, 0);
-        closeSync(fd);
-        if (header.toString('utf8').startsWith('SQLite format 3')) {
-          dbEncryptionKey = undefined;
-        }
-      } catch {
-        // header unreadable: fall through and let the constructor try the key
+    //
+    // B6: that is a bench host's decision about its own warm cache, and it
+    // stays. A production engine making it silently is writing its users'
+    // extracted claims to disk in plaintext beside an encrypted store, so
+    // production refuses. Boot refuses first (assertSidecarsCiphered); this
+    // is the same refusal for anything that reaches the cache another way.
+    if (dbEncryptionKey && isPlaintextSqliteFile(path)) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new Error(plaintextSidecarMessage('The cache', path));
       }
+      dbEncryptionKey = undefined;
     }
     _shared = new CacheStore({ dbPath: path, dbEncryptionKey });
   }

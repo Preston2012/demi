@@ -15,9 +15,11 @@
 
 import type Database from 'better-sqlite3-multiple-ciphers';
 import type { IMemoryRepository } from '../repository/interface.js';
-import type { ScoredCandidate, MemoryRecord } from '../schema/memory.js';
+import type { ScoredCandidate } from '../schema/memory.js';
 import type { DateBounds } from './query-temporal.js';
 import { createLogger } from '../config.js';
+import { notOwnerArchivedPredicate, trustedMemoryReadPredicate } from '../repository/read-eligibility.js';
+import { rowToRecord } from '../repository/sqlite/row-mapping.js';
 
 const log = createLogger('temporal-range');
 
@@ -47,7 +49,8 @@ export async function searchTemporalRange(
     `SELECT * FROM memories
       WHERE user_id = @userId
         AND deleted_at IS NULL
-        AND trust_class != 'rejected'
+        AND ${trustedMemoryReadPredicate()}
+        AND ${notOwnerArchivedPredicate()}
         AND (
           /* upper bound: memory start is at or before query end */
           (@toIso IS NULL OR COALESCE(valid_from, created_at) <= @toIso)
@@ -109,59 +112,4 @@ function computeMidpoint(from?: Date, to?: Date): number {
   if (from) return from.getTime();
   if (to) return to.getTime();
   return Date.now(); // unreachable given the early-return above
-}
-
-/**
- * Minimal row → MemoryRecord mapping for the temporal-range candidate path.
- * Uses the same conventions as SqliteMemoryRepository.rowToRecord but is
- * defined here to avoid exporting the private repo helper. Embeddings are
- * not loaded (cross-encoder reranker recomputes on demand from candidate text).
- */
-function rowToRecord(row: Record<string, unknown>): MemoryRecord {
-  return {
-    id: row.id as string,
-    userId: (row.user_id as string) || 'system',
-    externalRef: (row.external_ref as string) || null,
-    claim: row.claim as string,
-    subject: row.subject as string,
-    scope: row.scope as MemoryRecord['scope'],
-    validFrom: (row.valid_from as string) || null,
-    validTo: (row.valid_to as string) || null,
-    provenance: row.provenance as MemoryRecord['provenance'],
-    trustClass: row.trust_class as MemoryRecord['trustClass'],
-    confidence: row.confidence as number,
-    sourceHash: row.source_hash as string,
-    supersedes: (row.supersedes as string) || null,
-    conflictsWith: JSON.parse((row.conflicts_with as string) || '[]'),
-    reviewStatus: row.review_status as MemoryRecord['reviewStatus'],
-    accessCount: row.access_count as number,
-    lastAccessed: row.last_accessed as string,
-    createdAt: row.created_at as string,
-    updatedAt: row.updated_at as string,
-    embedding: null,
-    permanenceStatus: (row.permanence_status as MemoryRecord['permanenceStatus']) || 'provisional',
-    hubId: (row.hub_id as string) || null,
-    hubScore: (row.hub_score as number) ?? 0,
-    resolution: (row.resolution as number) ?? 3,
-    memoryType: (row.memory_type as MemoryRecord['memoryType']) ?? 'declarative',
-    versionNumber: (row.version_number as number) ?? 1,
-    parentVersionId: (row.parent_version_id as string) || null,
-    frozenAt: (row.frozen_at as string) || null,
-    decayScore: (row.decay_score as number) ?? 1,
-    storageTier: (row.storage_tier as MemoryRecord['storageTier']) ?? 'active',
-    isInhibitory: !!(row.is_inhibitory as number),
-    inhibitionTarget: (row.inhibition_target as string) || null,
-    interferenceStatus: (row.interference_status as MemoryRecord['interferenceStatus']) ?? 'active',
-    correctionCount: (row.correction_count as number) ?? 0,
-    isFrozen: !!(row.is_frozen as number),
-    causedBy: (row.caused_by as string) || null,
-    leadsTo: (row.leads_to as string) || null,
-    canonicalFactId: (row.canonical_fact_id as string) || null,
-    isCanonical: row.is_canonical === undefined ? true : !!(row.is_canonical as number),
-    validAt: (row.valid_at as string) || null,
-    invalidAt: (row.invalid_at as string) || null,
-    persona: !!(row.persona as number),
-    sessionId: (row.session_id as string) || null,
-    episodeId: (row.episode_id as string) || null,
-  };
 }

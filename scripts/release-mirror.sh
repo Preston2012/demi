@@ -40,7 +40,9 @@ ALLOW=(
   docs
   models            # .gitkeep / placeholders only; large model blobs are gitignored
   README.md
+  SECURITY.md       # README links measured numbers into it, and it 404s without this
   LICENSE
+  .env.example      # Dockerfile:25 copies it, so the mirror cannot docker build without it
   Dockerfile
   docker-compose.yml
   package.json
@@ -57,16 +59,11 @@ DENY=(
   fixtures
   data
   docs/internal
-  docs/V2_ROADMAP.md
-  docs/hindsight-tempr-notes.md
-  docs/cc-packets
-  docs/client
   scripts/scorecard/host
   scripts/audit
   scripts/metrics
   scripts/track-a-dataset-prep
   scripts/session-scripts
-  scripts/logs
   docker-compose.bench.yml
   docker-compose.clone.yml
 )

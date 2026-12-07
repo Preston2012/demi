@@ -22,6 +22,7 @@ import { routeAnswerModel } from '../../../answer/router.js';
 import { classifyQuery } from '../../../retrieval/query-classifier.js';
 import { callLLM } from '../../llm-caller.js';
 import { maybeStoneForMaterializer } from '../../lib/stone-wiring.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
 
 interface CloneMemContext {
   id: string;
@@ -65,6 +66,10 @@ interface CloneMemResult {
   predicted_choice: string;
   predicted_full: string;
   correct: boolean;
+  /** S94: answer-time confidence from dispatch.answer(). Recorded, never acted
+   *  on here: the bench measures the signal, it does not gate on it. */
+  confidence?: number;
+  confidenceSource?: string;
   retrieved_count: number;
   retrieved_ids: string[];
   context_text_len: number;
@@ -190,7 +195,6 @@ async function main(): Promise<void> {
 
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const stone = maybeStoneForMaterializer(repo);
     const dispatch = createCoreDispatch(repo, config, stone);
 
@@ -230,6 +234,9 @@ async function main(): Promise<void> {
       const totalStart = performance.now();
       let predicted = '';
       let predicted_choice = '';
+      // S94: undefined means not measured. Never defaulted, never counted.
+      let confidence: number | undefined;
+      let confidenceSource: string | undefined;
       let retrieved_count = 0;
       let retrieved_ids: string[] = [];
       let context_text_len = 0;
@@ -238,7 +245,7 @@ async function main(): Promise<void> {
       let _routedThisQ: { model: string; queryType: string } = { model: answerModel, queryType: 'unknown' };
       try {
         const tStart = performance.now();
-        const search = await dispatch.search(qa.question, maxRules);
+        const search = await dispatch.search(qa.question, maxRules, undefined, BENCH_PRINCIPAL);
         retrieval_ms = performance.now() - tStart;
         retrieved_count = (search as any).raw?.candidates?.length ?? 0;
         retrieved_ids = ((search as any).raw?.candidates ?? []).map((c: any) => c.id);
@@ -251,9 +258,27 @@ async function main(): Promise<void> {
         const activeModel = routed ? routed.model : answerModel;
         const activeSystem = routed?.promptSuffix ? `${ANSWER_PROMPT} ${routed.promptSuffix}` : ANSWER_PROMPT;
         _routedThisQ = { model: activeModel, queryType };
-        predicted = await callLLM(activeModel, activeSystem, userPrompt, 10, 0, {
-          cacheKey: 'demiurge:clonemem:answer:v1',
-        });
+        // S94: capture answer-time confidence without changing the prompt.
+        // callLLMWithConfidence sends the identical system prompt on a model
+        // that exposes logprobs and only asks for logprobs alongside; anything
+        // else keeps the plain call and records nothing, so the scorecard
+        // reports it as uncovered rather than the bench inventing a number.
+        // Nothing here refuses or drops a row.
+        const { callLLMWithConfidence, supportsLogprobs } = await import('../../llm-caller.js');
+        if (supportsLogprobs(activeModel)) {
+          const rich = await callLLMWithConfidence(activeModel, activeSystem, userPrompt, 10, 0, {
+            cacheKey: 'demiurge:clonemem:answer:v1',
+            query: qa.question,
+            retrievedFactCount: retrieved_count,
+          });
+          predicted = rich.text;
+          confidence = rich.confidence;
+          confidenceSource = rich.source;
+        } else {
+          predicted = await callLLM(activeModel, activeSystem, userPrompt, 10, 0, {
+            cacheKey: 'demiurge:clonemem:answer:v1',
+          });
+        }
         predicted_choice = parseChoiceLetter(predicted);
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
@@ -273,6 +298,8 @@ async function main(): Promise<void> {
         predicted_choice,
         predicted_full: predicted,
         correct,
+        confidence,
+        confidenceSource,
         retrieved_count,
         retrieved_ids,
         context_text_len,

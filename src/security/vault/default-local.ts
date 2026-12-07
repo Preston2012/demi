@@ -6,10 +6,10 @@ import {
   hkdfSync,
   type CipherGCM,
   type DecipherGCM,
+  randomUUID as uuid,
 } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, renameSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { v4 as uuid } from 'uuid';
 import type { VaultProvider, KeySource, SecretRef, VaultContext, CallerIdentity } from './types.js';
 
 /**
@@ -40,11 +40,27 @@ interface VaultRecord {
   ref: SecretRef;
   alg: string;
   kemCt?: string; // base64 KEM ciphertext (PQC envelope only)
-  iv: string; // base64
-  ct: string; // base64
-  tag: string; // base64
+  iv?: string; // base64; absent on a tombstone
+  ct?: string; // base64; absent on a tombstone
+  tag?: string; // base64; absent on a tombstone
   createdAt: string; // ISO timestamp
   tombstoned?: boolean;
+  /** F-010: when the delete happened, for ordering a restore against it. */
+  deletedAt?: string;
+}
+
+/**
+ * F-010: one line per deleted ref, in a file beside the vault.
+ *
+ * The vault JSONL is replayed last-line-wins, so a delete that lives only in
+ * that file is undone by anything that puts an older line after it: a restore
+ * from a backup taken before the delete, a merge of two vault files, a
+ * partially written tombstone line. This ledger is the record that survives
+ * that, and it is applied after the replay.
+ */
+interface VaultTombstone {
+  ref: SecretRef;
+  deletedAt: string;
 }
 
 interface PqcCrypto {
@@ -140,6 +156,9 @@ export class DefaultLocalVault implements VaultProvider {
     const record = this.index.get(ref);
     if (!record || record.tombstoned) return null;
 
+    // A tombstone carries no envelope at all, so there is nothing to decrypt
+    // even if one reached here past the check above.
+    if (record.iv === undefined || record.ct === undefined || record.tag === undefined) return null;
     const iv = Buffer.from(record.iv, 'base64');
     const ct = Buffer.from(record.ct, 'base64');
     const tag = Buffer.from(record.tag, 'base64');
@@ -180,13 +199,59 @@ export class DefaultLocalVault implements VaultProvider {
     return Boolean(r && !r.tombstoned);
   }
 
+  /**
+   * F-010 / F-007.
+   *
+   * The tombstone used to be `{ ...r, tombstoned: true }`, which appended a
+   * SECOND copy of the ciphertext and left the first one in the file. Deleting
+   * a secret wrote it down again. The tombstone carries the ref, the algorithm
+   * tag and the time now, and nothing that can be decrypted.
+   *
+   * Three writes, in this order, because each one is useless without the ones
+   * before it:
+   *
+   *  1. The tombstone ledger, which is the record that survives the vault file
+   *     being replaced by an older copy.
+   *  2. The tombstone line in the vault, so a reader that only has this file
+   *     still sees the delete.
+   *  3. Compaction, which rewrites the file without any line carrying a
+   *     deleted ref's envelope. Without it the original ciphertext sits in the
+   *     file forever and the delete is a flag rather than an erasure.
+   */
   async delete(ref: SecretRef, _caller: CallerIdentity): Promise<void> {
     this.ensureLoaded();
     const r = this.index.get(ref);
-    if (!r) return;
-    const tombstone: VaultRecord = { ...r, tombstoned: true };
+    if (!r || r.tombstoned) return;
+
+    const deletedAt = new Date().toISOString();
+    const tombstone: VaultRecord = { ref, alg: r.alg, createdAt: r.createdAt, tombstoned: true, deletedAt };
+
+    this.appendTombstone({ ref, deletedAt });
     this.index.set(ref, tombstone);
     this.appendRecord(tombstone);
+    this.compact();
+  }
+
+  /**
+   * Rewrite the vault file from the live index, dropping every line that
+   * carried a deleted ref's envelope.
+   *
+   * The file is append-only in normal operation, which is what made a delete
+   * leave the ciphertext behind: the tombstone said "ignore the line above"
+   * and the line above was still there to be read by anything that did not
+   * honour the tombstone.
+   */
+  private compact(): void {
+    const lines: string[] = [];
+    for (const record of this.index.values()) lines.push(JSON.stringify(record));
+
+    // Written to a sibling and renamed, never truncated in place. A crash
+    // partway through an in-place rewrite would take every live secret in the
+    // file with it, and this runs on every delete. rename is atomic within a
+    // filesystem, so a reader sees the old file or the new one.
+    const tmp = `${this.vaultFilePath}.compact-${uuid()}`;
+    writeFileSync(tmp, lines.length > 0 ? lines.join('\n') + '\n' : '', { mode: 0o600 });
+    renameSync(tmp, this.vaultFilePath);
   }
 
   /** Test/utility hook: reset the in-memory state. Does NOT touch disk. */
@@ -197,22 +262,119 @@ export class DefaultLocalVault implements VaultProvider {
     this.vaultKeypair = null;
   }
 
+  /** F-010: the tombstone ledger sits beside the vault file. */
+  private get tombstonePath(): string {
+    return `${this.vaultFilePath}.tombstones`;
+  }
+
+  /**
+   * F-010: replay the vault, then apply the tombstone ledger over it.
+   *
+   * Two things used to resurrect a deleted secret here.
+   *
+   * The replay is last-line-wins, so ANY line appended after a tombstone with
+   * the same ref undid the delete. That is not hypothetical: it is what a
+   * restore of an older vault file does, and what merging two vault files
+   * does. Deletion is absorbing now, so once a ref is seen tombstoned in this
+   * replay no later line can clear it.
+   *
+   * And a line that failed to parse was swallowed by a bare catch. One corrupt
+   * byte in a tombstone line meant the delete silently vanished and the
+   * secret came back on the next restart, which is exactly the systemd restart
+   * path the vault recovery test exercises. A corrupt line is refused now,
+   * with the file and the line number, because a vault whose deletions may be
+   * missing must not boot as though they are not.
+   *
+   * The ledger is applied last and unconditionally. It is what makes a
+   * deletion survive the vault file itself being replaced by an older copy.
+   */
   private ensureLoaded(): void {
     if (this.loaded) return;
     mkdirSync(dirname(this.vaultFilePath), { recursive: true });
+
+    const tombstoned = new Set<SecretRef>();
+
     if (existsSync(this.vaultFilePath)) {
       const raw = readFileSync(this.vaultFilePath, 'utf8');
-      for (const line of raw.split('\n')) {
+      const lines = raw.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
         if (!line) continue;
+        let r: VaultRecord;
         try {
-          const r = JSON.parse(line) as VaultRecord;
-          this.index.set(r.ref, r);
+          r = JSON.parse(line) as VaultRecord;
         } catch {
-          // ignore corrupt line; the next clean append will succeed
+          throw new Error(
+            `DefaultLocalVault: unreadable record at ${this.vaultFilePath}:${i + 1}. ` +
+              `Refusing to load rather than boot a vault whose deletions may be missing. ` +
+              `Repair or remove the line, then restart.`,
+          );
         }
+        if (tombstoned.has(r.ref)) continue;
+        if (r.tombstoned) {
+          tombstoned.add(r.ref);
+          this.index.set(r.ref, this.scrubbed(r));
+          continue;
+        }
+        this.index.set(r.ref, r);
       }
     }
+
+    for (const t of this.readTombstoneLedger()) {
+      const existing = this.index.get(t.ref);
+      this.index.set(t.ref, {
+        ref: t.ref,
+        alg: existing?.alg ?? 'unknown',
+        createdAt: existing?.createdAt ?? t.deletedAt,
+        tombstoned: true,
+        deletedAt: t.deletedAt,
+      });
+    }
+
     this.loaded = true;
+  }
+
+  /** A tombstone with no envelope on it, whatever the stored line carried. */
+  private scrubbed(r: VaultRecord): VaultRecord {
+    return {
+      ref: r.ref,
+      alg: r.alg,
+      createdAt: r.createdAt,
+      tombstoned: true,
+      ...(r.deletedAt ? { deletedAt: r.deletedAt } : {}),
+    };
+  }
+
+  /**
+   * F-010: every ref this vault has been told to delete, with when.
+   *
+   * Public so a restore can ask whether the bundle it is about to lay down
+   * predates a deletion, which is the difference between recovering a vault
+   * and undoing an erasure.
+   */
+  readTombstoneLedger(): VaultTombstone[] {
+    if (!existsSync(this.tombstonePath)) return [];
+    const out: VaultTombstone[] = [];
+    const raw = readFileSync(this.tombstonePath, 'utf8');
+    const lines = raw.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!line) continue;
+      try {
+        out.push(JSON.parse(line) as VaultTombstone);
+      } catch {
+        throw new Error(
+          `DefaultLocalVault: unreadable tombstone at ${this.tombstonePath}:${i + 1}. ` +
+            `Refusing to load rather than lose a deletion. Repair or remove the line, then restart.`,
+        );
+      }
+    }
+    return out;
+  }
+
+  private appendTombstone(tombstone: VaultTombstone): void {
+    mkdirSync(dirname(this.tombstonePath), { recursive: true });
+    appendFileSync(this.tombstonePath, JSON.stringify(tombstone) + '\n', { mode: 0o600 });
   }
 
   private appendRecord(record: VaultRecord): void {
@@ -235,8 +397,7 @@ export class DefaultLocalVault implements VaultProvider {
       const encapsulate = mod.encapsulate as ((pub: Buffer) => { sharedKey: Buffer; ciphertext: Buffer }) | undefined;
       const decapsulate = mod.decapsulate as ((priv: Buffer, ct: Buffer) => Buffer) | undefined;
       const generateKeyPairSync = mod.generateKeyPairSync as
-        | ((type: string, options?: unknown) => { publicKey: unknown; privateKey: unknown })
-        | undefined;
+        ((type: string, options?: unknown) => { publicKey: unknown; privateKey: unknown }) | undefined;
       if (!encapsulate || !decapsulate || !generateKeyPairSync) {
         this.pqc = null;
         return null;

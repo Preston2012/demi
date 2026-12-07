@@ -14,6 +14,7 @@
  */
 
 import { performance } from 'node:perf_hooks';
+import { SCRIPT_PRINCIPAL } from './principal.js';
 
 async function main() {
   console.log('\n=== DEMIURGE ENGINE DEMO ===\n');
@@ -73,7 +74,7 @@ async function main() {
 
   console.log('Query: "What allergies does the user have?"');
   const tStart = performance.now();
-  const search1 = await dispatch.search('What allergies does the user have?', 10);
+  const search1 = await dispatch.search('What allergies does the user have?', 10, undefined, SCRIPT_PRINCIPAL);
   const t1 = performance.now() - tStart;
   console.log(`  retrieved ${(search1 as any).raw?.candidates?.length ?? 0} candidates in ${t1.toFixed(1)}ms`);
   console.log(`  injected context (${(search1.contextText ?? '').length} chars):`);
@@ -98,7 +99,7 @@ async function main() {
   console.log();
 
   console.log('Query: "Where does the user work?"');
-  const search2 = await dispatch.search('Where does the user work?', 10);
+  const search2 = await dispatch.search('Where does the user work?', 10, undefined, SCRIPT_PRINCIPAL);
   console.log(`  retrieved ${(search2 as any).raw?.candidates?.length ?? 0} candidates`);
   console.log('  context:');
   console.log('    ' + (search2.contextText ?? '').split('\n').slice(0, 5).join('\n    '));
@@ -109,7 +110,7 @@ async function main() {
   // -------------------------------------------------------------------
   console.log('--- 4. Query with no support ---');
   console.log('Query: "What is the user\'s social security number?"');
-  const search3 = await dispatch.search("What is the user's social security number?", 10);
+  const search3 = await dispatch.search("What is the user's social security number?", 10, undefined, SCRIPT_PRINCIPAL);
   const ctx3 = search3.contextText ?? '';
   console.log(`  retrieved ${(search3 as any).raw?.candidates?.length ?? 0} candidates`);
   console.log(`  context length: ${ctx3.length}`);

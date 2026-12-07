@@ -1,6 +1,7 @@
 import type { CoreDispatch } from '../core/dispatch.js';
 import type { BenchmarkCorpus, BenchmarkResult, BenchmarkReport, QuestionFixture } from './types.js';
 import { evaluateAnswer } from './evaluator.js';
+import { BENCH_PRINCIPAL } from './principal.js';
 
 /**
  * Benchmark runner. Seeds memories from corpus, then runs retrieval +
@@ -100,7 +101,7 @@ async function runSingleQuestion(
 
   // Retrieve + inject
   const retrievalStart = performance.now();
-  const searchResult = await dispatch.search(question.question, config.maxRules);
+  const searchResult = await dispatch.search(question.question, config.maxRules, undefined, BENCH_PRINCIPAL);
   const retrievalTimeMs = performance.now() - retrievalStart;
 
   // Generate answer via LLM

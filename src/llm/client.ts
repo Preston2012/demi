@@ -36,10 +36,19 @@
  *      Existing positional callers untouched.
  */
 
-import { SELF_REPORT_INSTRUCTION, extractConfidence, type ConfidenceSource, type LogprobToken } from './confidence.js';
+import {
+  ABSTAIN_REWARD_INSTRUCTION,
+  SELF_REPORT_INSTRUCTION,
+  extractConfidence,
+  type ConfidenceSource,
+  type ConfidenceComponents,
+  type LogprobToken,
+} from './confidence.js';
 import { recordLlmCall, recordDecision } from '../telemetry/index.js';
 import { getProviderName } from './provider-name.js';
 import { filterChain, DEFAULT_ORDER } from './provider-availability.js';
+import { costUsd } from './pricing.js';
+import { acquire, record as recordSpend, type Provider as SpendProvider } from './spend-ledger.js';
 
 // ---------------------------------------------------------------------------
 // Provider Health Tracking
@@ -60,11 +69,49 @@ const FINAL_FALLBACK = 'gpt-4.1-mini';
 const M12_BACKOFF_BASE_MS = parseInt(process.env.LLM_BACKOFF_BASE_MS || '250', 10);
 const M12_BACKOFF_MAX_RETRIES = parseInt(process.env.LLM_BACKOFF_MAX_RETRIES || '3', 10);
 
+/*
+ * S106: the deadline that stops one wedged socket from stopping a whole run.
+ *
+ * Per ATTEMPT, not per chain: backoffAttempt retries inside a single provider
+ * and each retry gets its own full deadline, because a deadline shared across
+ * retries would shrink to nothing by the last one.
+ *
+ * 120s is a ceiling, not a tuned value [unmeasured: no latency distribution
+ * has been taken for the extraction cell]. It is set high enough that only a
+ * stalled call should reach it, and it wants lowering once that distribution
+ * exists. Stated rather than inherited so the value is greppable.
+ */
+const LLM_REQUEST_TIMEOUT_MS = parseInt(process.env.LLM_REQUEST_TIMEOUT_MS || '120000', 10);
+
+/**
+ * S101: an empty account is not a rate limit, and it arrives wearing one.
+ *
+ * OpenAI answers an exhausted balance with HTTP 429 and an `insufficient_quota`
+ * code, and Mistral answers it with 402. Before this, the 429 matched the
+ * retryable branch, so the engine backed off and retried a provider that could
+ * never pay out, then failed over recording the reason as `rate_limit`. Nothing
+ * in the record ever said the words "out of credit", so the first real signal
+ * would have been the day the last provider in the chain failed too.
+ *
+ * Read the body, not the status. The status alone cannot say whether a 429 is
+ * weather or an empty wallet.
+ */
+export function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/\b402\b/.test(msg)) return true;
+  return /insufficient[_ ]?quota|exceeded your current quota|billing|payment required|no credit|out of credits|hard limit/i.test(
+    msg,
+  );
+}
+
 function isRetryableError(err: unknown): boolean {
   // S65 M12: classify errors as retryable (transient) vs not (auth, schema).
   // Provider-side rate limits and 5xx are retryable; 4xx other than 429
   // means the request is malformed and a retry won't fix it.
   const msg = err instanceof Error ? err.message : String(err);
+  // S101: quota first. Backing off against an empty account spends the wait and
+  // ends in the same place, and it makes the failover reason a lie.
+  if (isQuotaError(err)) return false;
   if (/\b429\b/.test(msg)) return true;
   if (/\b5\d\d\b/.test(msg)) return true;
   if (/timeout|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|EPIPE/i.test(msg)) return true;
@@ -135,9 +182,13 @@ function getFallbackChain(primaryModel: string): string[] {
  * `provider_failover` telemetry decision. Reasons feed the per-cell ordering
  * loop (which providers fail, and how, for each route).
  */
-function classifyFailoverReason(err: unknown, provider: string): string {
+export function classifyFailoverReason(err: unknown, provider: string): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (/not set/i.test(msg)) return 'provider_absent';
+  // S101: before provider_down, because a provider marked down for running out
+  // of credit is still out of credit, and the operator needs the reason that
+  // costs money rather than the one that describes the symptom.
+  if (isQuotaError(err)) return 'quota_exhausted';
   if (isProviderDown(provider)) return 'provider_down';
   if (/\b429\b|rate.?limit/i.test(msg)) return 'rate_limit';
   if (/timeout|ETIMEDOUT|ECONNRESET|EAI_AGAIN/i.test(msg)) return 'timeout';
@@ -219,7 +270,10 @@ export function resetProviderHealth(): void {
   }
 }
 
-function supportsLogprobs(model: string): boolean {
+export function supportsLogprobs(model: string): boolean {
+  // S310 T-448: the gpt-6 family refuses logprobs except at reasoning_effort
+  // none (probed 2026-09-25), so it supports them only in that mode.
+  if (isOpenAIReasoningModel(model)) return (openAIReasoningEffort() ?? DEFAULT_OPENAI_REASONING_EFFORT) === 'none';
   // OpenAI chat/completions and xAI both expose logprobs over the OpenAI-compat API.
   // Anthropic, Gemini, Mistral, DeepSeek do not (or expose only token-id-based variants).
   if (model.startsWith('gpt')) return true;
@@ -353,6 +407,12 @@ export interface LLMCallOpts {
   /** AbortSignal for caller-driven cancellation. */
   signal?: AbortSignal;
   /**
+   * S106: per-attempt deadline in ms. Defaults to LLM_REQUEST_TIMEOUT_MS.
+   * 0 or a negative value disables the deadline, which is the only way to get
+   * the pre-S106 hang-forever behaviour and has to be asked for by name.
+   */
+  timeoutMs?: number;
+  /**
    * Lock-routing (S77): disable the implicit per-model fallback chain. When
    * true, only `model` is attempted (no getFallbackChain expansion). The
    * provider-chain runner sets this so IT owns failover; the bench model-pin
@@ -372,9 +432,81 @@ interface ProviderRichResult {
   logprobs?: LogprobToken[];
   promptTokens?: number;
   cachedTokens?: number;
+  /** S96: output tokens, needed for cost and never previously carried. */
+  completionTokens?: number;
+}
+
+/**
+ * S106. Run one provider call under a deadline.
+ *
+ * Returns whatever `fn` returns. On deadline expiry it throws an Error whose
+ * message contains "timeout", which is what isRetryableError and classifyError
+ * already key on, so a stalled call becomes a retryable timeout rather than an
+ * unclassified hard error.
+ *
+ * A cancel supplied by the caller propagates untranslated, because it rejects
+ * the inner promise and the inner promise wins the race carrying its own
+ * message. Nothing inspects the error text to tell the two cases apart.
+ */
+export async function withRequestDeadline<T>(opts: LLMCallOpts, fn: (o: LLMCallOpts) => Promise<T>): Promise<T> {
+  const ms = opts.timeoutMs ?? LLM_REQUEST_TIMEOUT_MS;
+  if (!Number.isFinite(ms) || ms <= 0) return fn(opts);
+
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // Combine, never replace: a caller signal and the deadline must both be able
+  // to abort the same request.
+  const signal =
+    opts.signal !== undefined && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([opts.signal, controller.signal])
+      : (opts.signal ?? controller.signal);
+
+  /*
+   * S106, second version. The first version aborted the controller and awaited
+   * the call, which is a COOPERATIVE deadline: it ends the request only if the
+   * callee honours the signal. fetch does, but that makes the guarantee
+   * conditional on the exact component that was wedged, and its own test proved
+   * it by hanging on a promise that never settles.
+   *
+   * A race does not ask. The deadline rejects on its own schedule whatever the
+   * callee does, and the abort still fires beside it so the socket is released
+   * rather than left dangling.
+   */
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      // The word "timeout" is load-bearing: isRetryableError and classifyError
+      // both key on it, and a raw AbortError ("This operation was aborted")
+      // matches neither, so it would be filed as a hard error and never retried.
+      reject(new Error(`llm request timeout after ${ms}ms`));
+    }, ms);
+  });
+
+  try {
+    // A caller cancel propagates untranslated, because it rejects the inner
+    // promise and the inner promise wins the race carrying its own message.
+    return await Promise.race([fn({ ...opts, signal }), deadline]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function callProvider(
+  model: string,
+  systemPrompt: string,
+  userMessage: string,
+  maxTokens: number,
+  temperature: number,
+  opts: LLMCallOpts = {},
+): Promise<ProviderRichResult> {
+  // S106: every path to a provider goes through the deadline.
+  return withRequestDeadline(opts, (o) =>
+    callProviderDispatch(model, systemPrompt, userMessage, maxTokens, temperature, o),
+  );
+}
+
+async function callProviderDispatch(
   model: string,
   systemPrompt: string,
   userMessage: string,
@@ -410,6 +542,20 @@ async function callProviderRaw(
   temperature: number,
   opts: LLMCallOpts = {},
 ): Promise<ProviderRichResult> {
+  // S106: every path to a provider goes through the deadline.
+  return withRequestDeadline(opts, (o) =>
+    callProviderRawDispatch(model, systemPrompt, userMessage, maxTokens, temperature, o),
+  );
+}
+
+async function callProviderRawDispatch(
+  model: string,
+  systemPrompt: string,
+  userMessage: string,
+  maxTokens: number,
+  temperature: number,
+  opts: LLMCallOpts = {},
+): Promise<ProviderRichResult> {
   if (supportsLogprobs(model)) {
     if (model.startsWith('gpt')) {
       return callOpenAIWithLogprobs(model, systemPrompt, userMessage, maxTokens, temperature, opts);
@@ -432,6 +578,48 @@ async function callProviderRaw(
  * Back-compat positional signature. Existing callers pass model/system/user
  * only. New callers should pass `opts.cacheKey` for prompt-cache routing.
  */
+/**
+ * S310: ONE meter for every model call, success or failure. Until S310 the
+ * spend ledger and the llm_calls row were written inside callLLM only, and
+ * callLLMWithConfidence (every answer the engine gives) wrote neither, so the
+ * ledger, the per-provider caps that read it and every bench cost receipt
+ * missed the largest cost the engine has. Both entry points call these two
+ * functions now, and a test holds each of them to it.
+ */
+function meterSuccess(provider: string, model: string, raw: ProviderRichResult, startedAt: number): void {
+  if (raw.promptTokens !== undefined) {
+    recordCacheUsage(provider, raw.promptTokens, raw.cachedTokens ?? 0);
+  }
+  // W0: the spend ledger, recorded from the SAME token values the telemetry
+  // row below uses. Two counters reading two sources would eventually
+  // disagree about one call and there would be no way to say which was right.
+  recordSpend(provider as SpendProvider, model, raw.promptTokens, raw.completionTokens);
+  // Wedge 1.5 Phase 2 and S96: output tokens and cost are passed, and costUsd
+  // returns null for an unpriced model so it is recorded as unknown, not free.
+  recordLlmCall({
+    provider,
+    model,
+    tokens_in: raw.promptTokens,
+    tokens_out: raw.completionTokens,
+    cost_usd: costUsd(model, raw.promptTokens, raw.completionTokens) ?? undefined,
+    latency_ms: Date.now() - startedAt,
+    cache_hit: (raw.cachedTokens ?? 0) > 0,
+    retry_count: 0,
+    status: 'ok',
+  });
+}
+
+function meterFailure(provider: string, model: string, startedAt: number): void {
+  recordLlmCall({
+    provider,
+    model,
+    latency_ms: Date.now() - startedAt,
+    cache_hit: false,
+    retry_count: 0,
+    status: 'error',
+  });
+}
+
 export async function callLLM(
   model: string,
   systemPrompt: string,
@@ -461,34 +649,14 @@ export async function callLLM(
       // S65 M12: exponential backoff replaces the fixed 500ms retry.
       raw = await backoffAttempt(() => callProvider(candidateModel, prompt, userMessage, maxTokens, temperature, opts));
       recordSuccess(provider);
-      if (raw.promptTokens !== undefined) {
-        recordCacheUsage(provider, raw.promptTokens, raw.cachedTokens ?? 0);
-      }
-      // Wedge 1.5 Phase 2: record successful LLM call.
-      recordLlmCall({
-        provider,
-        model: candidateModel,
-        tokens_in: raw.promptTokens,
-        latency_ms: Date.now() - llmStart,
-        cache_hit: (raw.cachedTokens ?? 0) > 0,
-        retry_count: 0,
-        status: 'ok',
-      });
+      meterSuccess(provider, candidateModel, raw, llmStart);
       // S67: remove empty console.error noise. Successful fallback is
       // already observable via the per-provider health stats and the
       // recordSuccess/recordFailure counters.
       break;
     } catch (retryErr) {
       recordFailure(provider);
-      // Wedge 1.5 Phase 2: record failed LLM call.
-      recordLlmCall({
-        provider,
-        model: candidateModel,
-        latency_ms: Date.now() - llmStart,
-        cache_hit: false,
-        retry_count: 0,
-        status: 'error',
-      });
+      meterFailure(provider, candidateModel, llmStart);
       // W4 Track E: record the failover so cost + provider-health signal is
       // never silent. `to_model` is undefined on the last attempt (exhausted).
       recordFailover(candidateModel, chain[i + 1], classifyFailoverReason(retryErr, provider));
@@ -511,6 +679,10 @@ export interface LLMConfidenceResult {
   text: string;
   confidence: number;
   source: ConfidenceSource;
+  /** S94: the terms behind a blended confidence. Present only when more than
+   *  one signal was combined, so a caller can take the number apart instead of
+   *  trusting a label that used to say 'logprobs' for all of them. */
+  components?: ConfidenceComponents;
   modelUsed: string;
   logprobs?: LogprobToken[];
 }
@@ -556,21 +728,32 @@ export async function callLLMWithConfidence(
     }
 
     const basePrompt = candidateModel === model ? systemPrompt : stripRoutingSuffixes(systemPrompt);
-    const prompt = supportsLogprobs(candidateModel) ? basePrompt : `${basePrompt}\n\n${SELF_REPORT_INSTRUCTION}`;
+    // S87 (handoff 5.4): logprob and verbal confidence correlate only about 0.54,
+    // so the tag is worth having even from a logprob-capable model, and the payoff
+    // framing is a second, independent control. Both move together under one flag
+    // because the I-CALM ablation shows neither holds alone. Flag OFF reproduces
+    // the prior mutual exclusion exactly, which is the A/B baseline.
+    const calibratedPrompting = process.env.DEMIURGE_CALIBRATED_PROMPTING === 'true';
+    let prompt: string;
+    if (calibratedPrompting) {
+      prompt = `${basePrompt}\n\n${ABSTAIN_REWARD_INSTRUCTION}\n\n${SELF_REPORT_INSTRUCTION}`;
+    } else {
+      prompt = supportsLogprobs(candidateModel) ? basePrompt : `${basePrompt}\n\n${SELF_REPORT_INSTRUCTION}`;
+    }
 
+    const llmStart = Date.now();
     try {
       // S65 M12: exponential backoff replaces the fixed 500ms retry.
       raw = await backoffAttempt(() =>
         callProviderRaw(candidateModel, prompt, userMessage, maxTokens, temperature, callOpts),
       );
       recordSuccess(provider);
-      if (raw.promptTokens !== undefined) {
-        recordCacheUsage(provider, raw.promptTokens, raw.cachedTokens ?? 0);
-      }
+      meterSuccess(provider, candidateModel, raw, llmStart);
       usedModel = candidateModel;
       break;
     } catch (retryErr) {
       recordFailure(provider);
+      meterFailure(provider, candidateModel, llmStart);
       // W4 Track E: observable failover (see callLLM).
       recordFailover(candidateModel, chain[i + 1], classifyFailoverReason(retryErr, provider));
       lastErr = retryErr;
@@ -597,6 +780,7 @@ export async function callLLMWithConfidence(
     source: extracted.source,
     modelUsed: usedModel,
   };
+  if (extracted.components) result.components = extracted.components;
   if (extracted.logprobs) result.logprobs = extracted.logprobs;
   return result;
 }
@@ -612,10 +796,109 @@ interface UsageBlock {
   prompt_tokens_details?: { cached_tokens?: number };
 }
 
-function extractUsage(usage: UsageBlock | undefined): { promptTokens: number; cachedTokens: number } {
+function extractUsage(usage: UsageBlock | undefined): {
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+} {
   const promptTokens = usage?.prompt_tokens ?? 0;
   const cachedTokens = usage?.prompt_tokens_details?.cached_tokens ?? 0;
-  return { promptTokens, cachedTokens };
+  // S96: this function read the completion count off the wire and dropped it on
+  // the floor, even though UsageBlock declared it above. Every llm_calls row has
+  // therefore carried tokens_out 0 since telemetry was added, and the cost gauge
+  // computed from it published 0 rather than a number.
+  const completionTokens = usage?.completion_tokens ?? 0;
+  return { promptTokens, cachedTokens, completionTokens };
+}
+
+/**
+ * S310 T-448: OpenAI's gpt-6 family (gpt-6-luna, gpt-6-sol, gpt-6-astra) are
+ * reasoning models, and their chat/completions request shape differs. Probed on
+ * 2026-09-25 (operator probe):
+ *   - max_tokens is refused with HTTP 400; max_completion_tokens is required
+ *   - temperature 0 is accepted only at reasoning_effort none (else only 1)
+ *   - logprobs are accepted only at reasoning_effort none
+ *   - efforts: none, low, medium, high, xhigh; 'minimal' is refused
+ *   - completion_tokens INCLUDES reasoning tokens, so cost from it is complete
+ * Models outside the family build exactly the body they built before.
+ */
+export function isOpenAIReasoningModel(model: string): boolean {
+  return model.startsWith('gpt-6');
+}
+
+const OPENAI_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
+
+/** OPENAI_REASONING_EFFORT, or undefined for the model's own default. An
+ *  unknown value throws: a typo must not silently bench the default effort. */
+/** S310 T-448: the effort a reasoning model gets when OPENAI_REASONING_EFFORT
+ *  is unset. low is the measured workhorse setting for gpt-6-luna (extraction
+ *  and answers, 2026-09-25); left to the API, Luna defaults to medium, which
+ *  measured no better and costs more reasoning tokens. */
+export const DEFAULT_OPENAI_REASONING_EFFORT = 'low';
+
+export function openAIReasoningEffort(): string | undefined {
+  const e = process.env.OPENAI_REASONING_EFFORT;
+  if (e === undefined || e === '') return undefined;
+  if (!(OPENAI_EFFORTS as readonly string[]).includes(e)) {
+    throw new Error(`OPENAI_REASONING_EFFORT=${e} is not one of ${OPENAI_EFFORTS.join(', ')}`);
+  }
+  return e;
+}
+
+/** Reasoning tokens are billed inside max_completion_tokens, so the caller's
+ *  visible-answer budget gets headroom on top. Measured on a multi-hop item:
+ *  low 64, medium 66, high 452 reasoning tokens. OPENAI_REASONING_HEADROOM
+ *  overrides. */
+function reasoningHeadroom(effort: string | undefined): number {
+  const o = Number(process.env.OPENAI_REASONING_HEADROOM);
+  if (Number.isFinite(o) && o >= 0 && process.env.OPENAI_REASONING_HEADROOM !== '') return o;
+  switch (effort) {
+    case 'none':
+      return 0;
+    case 'low':
+      return 1024;
+    case 'medium':
+      return 2048;
+    default:
+      return 4096;
+  }
+}
+
+export function openAIRequestBody(
+  model: string,
+  system: string,
+  user: string,
+  maxTokens: number,
+  temperature: number,
+  wantLogprobs: boolean,
+): Record<string, unknown> {
+  const messages = [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+  if (!isOpenAIReasoningModel(model)) {
+    const body: Record<string, unknown> = { model, max_tokens: maxTokens, temperature, messages };
+    if (wantLogprobs) {
+      body.logprobs = true;
+      body.top_logprobs = 1;
+    }
+    return body;
+  }
+  const effort = openAIReasoningEffort() ?? DEFAULT_OPENAI_REASONING_EFFORT;
+  const body: Record<string, unknown> = {
+    model,
+    max_completion_tokens: maxTokens + reasoningHeadroom(effort),
+    messages,
+  };
+  if (effort) body.reasoning_effort = effort;
+  if (effort === 'none') {
+    body.temperature = temperature;
+    if (wantLogprobs) {
+      body.logprobs = true;
+      body.top_logprobs = 1;
+    }
+  }
+  return body;
 }
 
 async function callOpenAI(
@@ -626,17 +909,8 @@ async function callOpenAI(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new Error('OPENAI_API_KEY not set');
-  const body: Record<string, unknown> = {
-    model,
-    max_tokens: maxTokens,
-    temperature,
-    messages: [
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ],
-  };
+  const key = acquire('openai');
+  const body = openAIRequestBody(model, system, user, maxTokens, temperature, false);
   if (opts.cacheKey) body.prompt_cache_key = opts.cacheKey;
   const r = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -650,8 +924,8 @@ async function callOpenAI(
   }
   const d = (await r.json()) as { choices?: Array<{ message?: { content?: string } }>; usage?: UsageBlock };
   const text = d.choices?.[0]?.message?.content ?? '';
-  const { promptTokens, cachedTokens } = extractUsage(d.usage);
-  return { text, promptTokens, cachedTokens };
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(d.usage);
+  return { text, promptTokens, cachedTokens, completionTokens };
 }
 
 async function callOpenAIWithLogprobs(
@@ -662,19 +936,8 @@ async function callOpenAIWithLogprobs(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new Error('OPENAI_API_KEY not set');
-  const body: Record<string, unknown> = {
-    model,
-    max_tokens: maxTokens,
-    temperature,
-    logprobs: true,
-    top_logprobs: 1,
-    messages: [
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ],
-  };
+  const key = acquire('openai');
+  const body = openAIRequestBody(model, system, user, maxTokens, temperature, true);
   if (opts.cacheKey) body.prompt_cache_key = opts.cacheKey;
   const r = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -698,8 +961,8 @@ async function callOpenAIWithLogprobs(
     token: t.token,
     logprob: t.logprob,
   }));
-  const { promptTokens, cachedTokens } = extractUsage(d.usage);
-  const result: ProviderRichResult = { text, promptTokens, cachedTokens };
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(d.usage);
+  const result: ProviderRichResult = { text, promptTokens, cachedTokens, completionTokens };
   if (lp && lp.length > 0) result.logprobs = lp;
   return result;
 }
@@ -712,8 +975,7 @@ async function callAnthropic(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) throw new Error('ANTHROPIC_API_KEY not set');
+  const key = acquire('anthropic');
   // Anthropic does not honor `prompt_cache_key`; cache_control blocks would be
   // a different shape and aren't wired here. Pass-through, no cache stat.
   const r = await fetch('https://api.anthropic.com/v1/messages', {
@@ -738,7 +1000,8 @@ async function callAnthropic(
   };
   const text = d.content?.[0]?.text ?? '';
   const promptTokens = d.usage?.input_tokens ?? 0;
-  return { text, promptTokens, cachedTokens: 0 };
+  const completionTokens = d.usage?.output_tokens ?? 0;
+  return { text, promptTokens, cachedTokens: 0, completionTokens };
 }
 
 async function callGemini(
@@ -749,8 +1012,7 @@ async function callGemini(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.GOOGLE_API_KEY;
-  if (!key) throw new Error('GOOGLE_API_KEY not set');
+  const key = acquire('google');
   const isNoThink = model.endsWith('-nothink');
   const actualModel = isNoThink ? model.replace('-nothink', '') : model;
   const adjustedMaxTokens = isNoThink ? maxTokens : Math.max(maxTokens * 3, 300);
@@ -779,6 +1041,9 @@ async function callGemini(
   const text = d.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
   const promptTokens = d.usageMetadata?.promptTokenCount ?? 0;
   // Gemini does not currently surface cached_tokens in this API.
+  // S96: this response type declares only promptTokenCount, so the output count
+  // is genuinely absent here rather than discarded. Left undefined so the cost
+  // path records null for it, because absence and zero are different facts.
   return { text, promptTokens, cachedTokens: 0 };
 }
 
@@ -790,8 +1055,7 @@ async function callXAI(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.XAI_API_KEY;
-  if (!key) throw new Error('XAI_API_KEY not set');
+  const key = acquire('xai');
   const adjustedMaxTokens = model.includes('reasoning') ? Math.max(maxTokens * 3, 450) : maxTokens;
   // xAI does not implement prompt_cache_key as of 2026-05; passes through.
   const r = await fetch('https://api.x.ai/v1/chat/completions', {
@@ -814,8 +1078,8 @@ async function callXAI(
   }
   const d = (await r.json()) as { choices?: Array<{ message?: { content?: string } }>; usage?: UsageBlock };
   const text = d.choices?.[0]?.message?.content ?? '';
-  const { promptTokens, cachedTokens } = extractUsage(d.usage);
-  return { text, promptTokens, cachedTokens };
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(d.usage);
+  return { text, promptTokens, cachedTokens, completionTokens };
 }
 
 async function callXAIWithLogprobs(
@@ -826,8 +1090,7 @@ async function callXAIWithLogprobs(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.XAI_API_KEY;
-  if (!key) throw new Error('XAI_API_KEY not set');
+  const key = acquire('xai');
   const adjustedMaxTokens = model.includes('reasoning') ? Math.max(maxTokens * 3, 450) : maxTokens;
   const r = await fetch('https://api.x.ai/v1/chat/completions', {
     method: 'POST',
@@ -861,8 +1124,8 @@ async function callXAIWithLogprobs(
     token: t.token,
     logprob: t.logprob,
   }));
-  const { promptTokens, cachedTokens } = extractUsage(d.usage);
-  const result: ProviderRichResult = { text, promptTokens, cachedTokens };
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(d.usage);
+  const result: ProviderRichResult = { text, promptTokens, cachedTokens, completionTokens };
   if (lp && lp.length > 0) result.logprobs = lp;
   return result;
 }
@@ -875,8 +1138,7 @@ async function callMistral(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.MISTRAL_API_KEY;
-  if (!key) throw new Error('MISTRAL_API_KEY not set');
+  const key = acquire('mistral');
   // Mistral auto-caches identical prefixes, `cached_tokens` reported in usage.
   const r = await fetch('https://api.mistral.ai/v1/chat/completions', {
     method: 'POST',
@@ -898,8 +1160,8 @@ async function callMistral(
   }
   const d = (await r.json()) as { choices?: Array<{ message?: { content?: string } }>; usage?: UsageBlock };
   const text = d.choices?.[0]?.message?.content ?? '';
-  const { promptTokens, cachedTokens } = extractUsage(d.usage);
-  return { text, promptTokens, cachedTokens };
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(d.usage);
+  return { text, promptTokens, cachedTokens, completionTokens };
 }
 
 async function callDeepSeek(
@@ -910,8 +1172,7 @@ async function callDeepSeek(
   temperature: number,
   opts: LLMCallOpts,
 ): Promise<ProviderRichResult> {
-  const key = process.env.DEEPSEEK_API_KEY;
-  if (!key) throw new Error('DEEPSEEK_API_KEY not set');
+  const key = acquire('deepseek');
   // DeepSeek auto-caches identical prefixes, `cached_tokens` reported in usage.
   const r = await fetch('https://api.deepseek.com/v1/chat/completions', {
     method: 'POST',
@@ -933,8 +1194,8 @@ async function callDeepSeek(
   }
   const d = (await r.json()) as { choices?: Array<{ message?: { content?: string } }>; usage?: UsageBlock };
   const text = d.choices?.[0]?.message?.content ?? '';
-  const { promptTokens, cachedTokens } = extractUsage(d.usage);
-  return { text, promptTokens, cachedTokens };
+  const { promptTokens, cachedTokens, completionTokens } = extractUsage(d.usage);
+  return { text, promptTokens, cachedTokens, completionTokens };
 }
 
 // supportsPromptCache exported for benches that want to log "this provider has cache support".

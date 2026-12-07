@@ -1,5 +1,5 @@
-import { v4 as uuid } from 'uuid';
-import type { IMemoryRepository } from '../repository/interface.js';
+import { randomUUID as uuid } from 'node:crypto';
+import { SYSTEM_SCOPE, type IMemoryRepository } from '../repository/interface.js';
 import type { Config } from '../config.js';
 import type { SelfPlayRun, SelfPlayResult } from '../schema/memory.js';
 import { AuditAction } from '../schema/audit.js';
@@ -52,17 +52,29 @@ export async function runSelfPlay(
   };
 
   await repo.insertSelfPlayRun(run);
-  await repo.appendAuditLog({
-    memoryId: null,
-    action: AuditAction.SELF_PLAY_STARTED,
-    details: `Run ${runId}: ${cfg.queriesPerRun} queries planned`,
-  });
+  // Self-play is an engine maintenance run, not work done for a tenant. There is
+  // no user on whose behalf the run was started, so the audit row belongs to the
+  // engine's own partition. runSelfPlay takes no principal and has none to take:
+  // its dispatch entry point declares none either.
+  await repo.appendAuditLog(
+    {
+      memoryId: null,
+      action: AuditAction.SELF_PLAY_STARTED,
+      details: `Run ${runId}: ${cfg.queriesPerRun} queries planned`,
+    },
+    SYSTEM_SCOPE,
+  );
 
   log.info({ runId, queries: cfg.queriesPerRun }, 'Self-play started');
 
   // Sample memories to generate queries from
   const allMemories: { id: string; claim: string; subject: string }[] = [];
-  for await (const record of repo.exportAll()) {
+  // S291: this read as though it swept the whole store. It never did. exportAll's
+  // omitted principal resolved to 'system' and exportPage filters
+  // `WHERE user_id = @userId`, so self-play has only ever generated queries from
+  // the system partition's own rows. Naming the scope does not change which rows
+  // arrive, it stops the code implying it sees more than it does.
+  for await (const record of repo.exportAll(SYSTEM_SCOPE)) {
     if (record.trustClass === 'confirmed' || record.trustClass === 'auto-approved') {
       allMemories.push({ id: record.id, claim: record.claim, subject: record.subject });
     }
@@ -86,7 +98,9 @@ export async function runSelfPlay(
     const query = generateQuery(mem.claim, mem.subject);
 
     try {
-      const result = await retrieve(repo, query, config, cfg.topKCheck);
+      // AF-C09b: the sweep samples system rows (exportAll(SYSTEM_SCOPE) above),
+      // so it reads the system partition by name instead of by omission.
+      const result = await retrieve(repo, query, config, cfg.topKCheck, { userId: SYSTEM_SCOPE });
       const foundIds = result.candidates.map((c) => c.id);
       const found = foundIds.includes(mem.id);
 
@@ -124,11 +138,15 @@ export async function runSelfPlay(
   run.notes = `${passed}/${sampled.length} passed (${((passed / sampled.length) * 100).toFixed(1)}%)`;
 
   await repo.updateSelfPlayRun(runId, run);
-  await repo.appendAuditLog({
-    memoryId: null,
-    action: AuditAction.SELF_PLAY_COMPLETED,
-    details: run.notes,
-  });
+  // Same engine-owned audit row as the start of the run above.
+  await repo.appendAuditLog(
+    {
+      memoryId: null,
+      action: AuditAction.SELF_PLAY_COMPLETED,
+      details: run.notes,
+    },
+    SYSTEM_SCOPE,
+  );
 
   log.info({ runId, passed, failed, total: sampled.length }, 'Self-play complete');
   return run;

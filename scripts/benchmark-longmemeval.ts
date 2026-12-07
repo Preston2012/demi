@@ -26,6 +26,9 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { callJudgeCached } from '../src/benchmark/judge-cache.js';
 import { computeManifest, manifestedFilename, AdapterMode } from '../src/benchmark/lib/manifest.js';
 import { maybeStoneForMaterializer } from '../src/benchmark/lib/stone-wiring.js';
+import { totals as spendTotals, summary as spendSummary } from '../src/llm/spend-ledger.js';
+import { captureRetrieval, emptyCapture } from '../src/benchmark/lib/retrieval-capture.js';
+import { assertPreBenchGate } from '../src/benchmark/lib/pre-bench-gate.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -47,6 +50,10 @@ function parseLmeDate(raw: string | undefined): string | undefined {
 }
 
 async function main() {
+  // R3 door: this is a paid run whose result becomes the archive every later
+  // number is judged against. The gate is here and not in the launchers because
+  // the runner is the one place every entry point arrives at.
+  assertPreBenchGate('lme');
   // S59A: bench-env preamble. Per #464 LME default routed (+18pp vs unrouted).
   const { ensureBenchEnv } = await import('../src/benchmark/lib/bench-env.js');
   const { initBenchTelemetry } = await import('../src/benchmark/lib/bench-telemetry.js');
@@ -194,9 +201,18 @@ async function main() {
     answer_model: string;
     query_type: string;
     correct: boolean;
+    /** S94: answer-time confidence from dispatch.answer(). Recorded, never acted
+     *  on here: the bench measures the signal, it does not gate on it. */
+    confidence?: number;
+    confidenceSource?: string;
     facts_seeded: number;
     retrieval_ms: number;
     total_ms: number;
+    /** S108/W1: what was retrieved and on what score. Shared with the other runners. */
+    memories_injected: number;
+    top_retrieval_score: number | null;
+    candidates_evaluated: number;
+    injected: Array<{ id: string; score: number; chars: number }>;
   }
 
   const results: Result[] = [];
@@ -309,6 +325,7 @@ async function main() {
         facts_seeded: 0,
         retrieval_ms: 0,
         total_ms: performance.now() - totalStart,
+        ...emptyCapture(),
       });
       console.log(
         `  [${i + 1}/${questionsToRun.length}] ${entry.question_id}: SKIP (0 seeded, extraction may have produced no claims)`,
@@ -424,9 +441,12 @@ Is the system answer correct? Accept paraphrases and equivalent information. Res
         answer_model: result.model,
         query_type: searchResult.raw.metadata.queryType,
         correct,
+        confidence: result.confidence,
+        confidenceSource: result.confidenceSource,
         facts_seeded: seeded,
         retrieval_ms: retrievalMs,
         total_ms: totalMs,
+        ...captureRetrieval(searchResult),
       });
 
       const status = correct ? 'PASS' : 'FAIL';
@@ -453,10 +473,16 @@ Is the system answer correct? Accept paraphrases and equivalent information. Res
         question: entry.question,
         expected: normalizedAnswer,
         predicted: '',
+        // S95: blank, not absent. The throwing path never reached a model or a
+        // classifier, and the shape it pushed was missing both fields entirely
+        // because nothing under scripts/ was type checked.
+        answer_model: '',
+        query_type: '',
         correct: false,
         facts_seeded: seeded,
         retrieval_ms: 0,
         total_ms: performance.now() - totalStart,
+        ...emptyCapture(),
       });
       console.error(`  [${i + 1}/${questionsToRun.length}] ERROR:`, err instanceof Error ? err.message : err);
     }
@@ -497,7 +523,26 @@ Is the system answer correct? Accept paraphrases and equivalent information. Res
     mode,
     timestamp: new Date().toISOString(),
     config: { maxRules, answerModel, judgeModel, mode },
-    summary: { total: scored.length, correct, accuracy: correct / scored.length, skipped: skipped.length },
+    summary: {
+      total: scored.length,
+      correct,
+      accuracy: correct / scored.length,
+      skipped: skipped.length,
+      // W0/S108: the token receipt, identical to the LOCOMO block. Read from
+      // the spend ledger, which recorded every call as it completed, rather
+      // than counted a second time here. `unpricedCalls` is separate because a
+      // model with no price entry yields null, never 0, so a run containing one
+      // has a cost that is a FLOOR and this field is what says so.
+      tokens: {
+        calls: spendTotals().calls,
+        tokensIn: spendTotals().tokensIn,
+        tokensOut: spendTotals().tokensOut,
+        costUsd: spendTotals().costUsd,
+        unpricedCalls: spendTotals().unpricedCalls,
+        ledgerLoadedFrom: spendTotals().ledgerLoadedFrom,
+        byProvider: spendSummary(),
+      },
+    },
     byType,
     results,
     manifest,

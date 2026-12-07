@@ -7,6 +7,8 @@
  * the engine actually retrieve?" (Recall@K with held-out labels).
  */
 
+import type { RiskCoverageCurve } from './risk-coverage.js';
+
 export type CalibrationBenchId = 'ece-brier' | 'recall';
 
 // ----- ECE / Brier -----
@@ -81,9 +83,18 @@ export interface CalibrationReport {
     mode: 'mini' | 'full';
     answerModel: string;
     judgeModel: string;
+    /** S95: which judge system-slot config graded this run. Absent means the
+     *  pre-S95 duplicate strict prompt; the two are not the same measurement. */
+    judgeSystem?: string;
     maxRules: number;
     seed?: number;
     numBuckets: number;
+    /** Abstention-gate config this run executed under. Recorded so a report
+     *  is self-describing: without it a gate-on and a gate-off run are
+     *  indistinguishable after the fact, and every later read of the numbers
+     *  needs a guess about which config produced them. */
+    abstentionGate: boolean;
+    abstainThreshold: number;
   };
   summary: {
     totalQuestions: number;
@@ -104,6 +115,8 @@ export interface CalibrationReport {
     band: 'excellent' | 'acceptable' | 'miscalibrated';
   };
   reliabilityDiagram: ReliabilityBucket[];
+  /** Abstention operating points over both populations. See risk-coverage.ts. */
+  riskCoverage: RiskCoverageCurve;
   results: CalibrationResult[];
 }
 

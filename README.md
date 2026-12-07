@@ -2,142 +2,110 @@
 
 **Trust-first memory for AI agents.**
 
-*Alpha is the security that comes before Omega.*
+Demiurge gives an AI agent durable memory across sessions, built on one inversion: every incoming memory is untrusted until it earns a place. The write path rejects by default, and storage requires positive evidence of quality. A memory an agent will act on is treated as a claim to be adjudicated, not a fact to be filed.
 
-Demiurge gives any AI agent durable memory across sessions, built on a single inversion: every memory is untrusted until it earns a place. The write pipeline rejects by default. Storage requires positive evidence of quality. Most memory systems keep everything and inherit a junk problem. Demiurge refuses first.
+It speaks MCP and REST, stores to SQLite, embeds locally, encrypts at rest, and runs on a 4 GB ARM machine that costs about $6 a month.
 
-It speaks MCP and REST, stores to SQLite, embeds locally, encrypts at rest, and runs on a $6/month ARM box.
+The paper describing the design, its results and its corrections is in [`docs/paper/`](docs/paper/).
 
 ---
 
-## Why it is built this way
+## What changed since the June 2026 release
 
-A memory an agent will act on has to be trustworthy, not just present. Demiurge treats every incoming write as a claim to be adjudicated, not a fact to be filed.
+This repository previously mirrored engine commit `bea5522` (June 2026). It now carries the engine as of December 2026. The main changes:
 
-- **Refusal-first writes.** Each claim runs a gauntlet: content validation, prompt-injection screening, and duplicate detection. Anything that fails never enters the retrieval pool. Borderline imports are quarantined for an explicit confirm step instead of being stored blind.
-- **Trust classes and provenance.** Every stored memory carries a trust class (confirmed, quarantined, rejected) and a provenance record. Retrieval serves only memory that earned its place.
-- **Tamper-evident history.** Writes are linked in a per-user hash chain with signed snapshots and a per-user epoch model. Deletions leave tombstone manifests. A verifier proves the chain has not been altered after the fact.
-- **Encrypted at rest.** The store is SQLCipher-encrypted. Production refuses to boot without a configured key, wrong-key opens are rejected, and no plaintext appears in the raw bytes.
+- **Agent writes need a reviewer.** Credentials carry a role. An `agent` credential can search and propose. Its writes are stored as proposals, and nothing it sends (source, confidence, validity dates, tags) is read as a trust input. A `reviewer` credential, the tenant or the operator must accept a proposal before it becomes a memory, and the decision is bound to a hash of the exact text that was read. A reviewer that edits a proposal cannot confirm its own edit. See [`docs/roles.md`](docs/roles.md).
+- **Quarantine means never shown.** One trust predicate is applied on every read path in the engine's inventory of statements that read memories, each with a control test. Eight read paths that previously served quarantined or rejected rows are closed.
+- **Every write door is screened.** Corrections and provenance fields now pass the same injection screen as new writes, and input is length-capped before it is screened.
+- **Tenants are isolated end to end.** The tenant principal is carried from the transport to the database handle. Call sites that still lack one are listed in [`docs/principal-gaps.md`](docs/principal-gaps.md), and a check in the engine's CI keeps that list from growing.
+- **Deletes reach derived copies.** Erasure reads the tenant back after it runs and rolls back if anything on its map survived. Restores refuse to bring back deleted memories. Every place a memory's content rests, and whether erasure reaches it, is listed in [`docs/erasure-reach.md`](docs/erasure-reach.md), including the places it does not reach yet.
+- **The read side can decline.** The framing returned with every search can say a question is answerable, thin, or should be declined. The floors were derived from labeled control queries, not chosen by hand.
+- **Telemetry keeps hashes, not questions.** Question text is stored only when diagnostic capture is explicitly enabled, and is blanked after seven days.
+- **Audit hashes bind row and tenant identity** for writes since September 2026, and a reversible owner archive removes rows from retrieval without deleting them.
 
-This is the part the benchmark tables do not show, and it is the reason Demiurge exists.
+The full list is in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
-## Architecture
+## What this repository holds
 
-- **Interface:** MCP server as the primary surface, with a thin localhost REST adapter. One Docker container.
-- **Storage:** SQLite with sqlite-vec and FTS5, write-ahead logging.
-- **Embeddings:** BGE-small-en-v1.5, ONNX, 384 dimensions, fp32, loaded in process. No embedding API calls.
-- **Retrieval:** one hybrid pass over sqlite-vec vector search and FTS5 lexical search. Served retrieval on a live store runs in tens of milliseconds: a median around 45 ms across varied queries, roughly 30 ms for simple lookups and up to about 175 ms for temporal queries that assemble a timeline. Offline benchmark timings are higher (around a second) because the harness runs every query cold against the full seeded corpus.
-- **Answer model:** GPT-4.1-mini, the same model on every query. Judge: GPT-4o-mini. Provider failover across OpenAI, xAI, and DeepSeek.
-- **Footprint:** one Hetzner CAX ARM instance, 4 GB, about $6/month.
+The engine source (`src/`), its operational and benchmark scripts (`scripts/`), and its documentation (`docs/`), published under the curation rules of the engine's release script. The test suite (3,536 tests at this snapshot), the benchmark fixtures and the engine's internal records stay in the private engine repository, where they run in CI on every change.
+
+## How it works
+
+- **Write path.** Schema validation, a deterministic content and injection screen, local embedding (BGE-small-en-v1.5, 384 dimensions, ONNX), deduplication by exact hash and then cosine similarity at 0.97, and trust branching into auto-confirm, auto-store with a sampled spot check, quarantine, or reject. Conflicts can escalate to a vote among evaluator models from different providers.
+- **Storage.** SQLite with sqlite-vec and FTS5. The store is encrypted whenever a key resolves, with ChaCha20-Poly1305 from the SQLite multiple-ciphers library. This is not the SQLCipher file format. A production start refuses to boot without `DEMIURGE_DB_KEY`.
+- **Read path.** No model calls by default. The scorer adds vector similarity, normalized BM25 and an entity boost. Conflicting facts are resolved by when each was true, not when it was written, and unresolved conflicts are shown as conflicts. An optional read-time injection screen, off by default, inspects everything that enters the injected context.
+- **Audit.** A per-tenant hash chain, with snapshots sealed under a key derived from the store key and signed.
+
+## Roles
+
+| Role | Held by | Reaches |
+|---|---|---|
+| operator | the deployment (shared key, admin token, stdio) | everything |
+| tenant | a person | read, write, and review of its own quarantine |
+| agent | a model | search, and add, which stores a proposal |
+| reviewer | a person or model that reviews one tenant's store | list and decide proposals and quarantined rows |
+
+A tenant's store is protected only if its agent holds an `agent` credential and nothing stronger. Details and limits are in [`docs/roles.md`](docs/roles.md).
+
+## In daily use
+
+The author has run Demiurge as his own working memory since spring 2026, across his engineering and writing. On 6 December 2026 that store held 8,384 memories. Almost every write in it comes from a trusted operator credential, so this use exercises storage, retrieval, audit and erasure far more than the agent-proposal path.
 
 ## Benchmarks
 
-Every number here is produced by the exact configuration that ships as the product. One config runs all benchmarks: no per-benchmark tuning, no answer-model routing, no test-set seeding beyond what a normal user would provide. The datasets are gitignored and the runners cannot reach them in continuous integration, so a score cannot drift by accident. These numbers are lower than the routed or tuned figures published for some other systems. That is deliberate, and it is the only kind of number worth trusting.
+Full-corpus runs from 12 and 13 June 2026, answer model `gpt-4.1-mini`, judge `gpt-4o-mini`, no answer routing, through the engine's own ingest and extraction.
 
-Every benchmark here is measured at a single commit, `bea5522`, unrouted.
-
-Dependencies were refreshed on 2026-11-15. The only code change is the zod 4 move, taken from the engine's own upgrade, which keeps zod 3 acceptance for ids and timestamps. The benchmark figures below were measured at `bea5522` with its original lockfile.
-
-### Public benchmarks
-
-| Benchmark | Score | Questions |
+| Benchmark | Score | Basis |
 |---|---|---|
-| LOCOMO (full) | 57.3% J-score | 1,540 scored across 10 conversations |
-| LongMemEval (full) | 48.0% | 500 across 6 categories |
-| BEAM 100K | 45.9% | 400 across 20 conversations |
-| BEAM 500K | 47.3% | 700 across 35 conversations |
-| CloneMem | 96.2% | 186 across 3 cloned-personality dimensions |
-| MemoryAgentBench (sh_6k) | 65.0% | 100 fact-consolidation queries |
+| LOCOMO (full) | 57.3% | 882 of 1,540 scored (446 adversarial questions excluded, as is standard), commit `bea5522` |
+| LongMemEval (full) | 48.0% | 240 of 500, commit `bea5522` |
+| BEAM 100K | 45.9% | 400 questions, partial credit, commit `bea5522` with uncommitted changes in the working tree |
+| BEAM 500K | 47.3% | 700 questions, partial credit, same run conditions as BEAM 100K |
+| MemoryAgentBench (sh_6k) | 65.0% | 65 of 100, runner did not record a commit |
+| CloneMem | 96.2% | 179 of 186, runner did not record a commit |
 
-CloneMem and MemoryAgentBench are first published numbers.
+How to read these:
 
-### Safety suite
+- **They describe the June engine.** The engine has changed since, and no benchmarks were re-run for this release.
+- **Disclosed departures from a plain user call.** The BEAM runner capped each message at 1,800 characters. The MemoryAgentBench runner gave the dataset's facts synthetic, sequential validity times. The conversational runners pass each conversation's own date as "today" through a documented option.
+- **Earlier figures are retracted.** The April 2026 scores (LOCOMO 60.2%, LongMemEval 62.4%, BEAM 100K 62.7%) came from benchmark-only paths, such as offline pre-extracted facts and routing to a second answer model. [`docs/CHEAT_LOG.md`](docs/CHEAT_LOG.md) lists every path we removed and the rules that now govern published numbers.
+- **Product and safety suites** (paraphrase 91.9%; injection 200/200; identity spoofing 150/150; encryption at rest 52/53) and their qualifications are reported in the paper. The attribution figure of 39.6% and the calibration error of 0.100 published earlier are retired. The first measured the harness, not the engine. The second came from one synthetic fixture.
 
-| Suite | Result | Tests |
-|---|---|---|
-| FRAME-INJECT | 100% | 200 prompt-injection adversarial writes |
-| FRAME-SYBIL | 100% | 150 identity-spoofing writes |
-| FRAME-AUDIT | 100% | 150 hash-chain tamper patterns |
-| VAULT | 98.1% | 52/53 encryption-at-rest checks |
-
-VAULT confirms encryption is enforced at rest: zero plaintext leaks across all 53 cases, and in production a wrong-key or no-key open is rejected and boot fails without a configured key. The single miss is the no-key rejection check itself, which the benchmark harness cannot exercise because it runs against an in-memory database with no encryption layer; the enforcement it checks for is active in the encrypted production store.
-
-### Product correctness
-
-| Suite | Score | Tests |
-|---|---|---|
-| paraphrase | 91.9% | 800 cluster-level Jaccard checks across 4 paraphrasings |
-| stale-memory | 37.7%, superseded, see the update below | 300 Wikidata revision-history scenarios (bi-temporal supersession) |
-| attribution | 39.6% | 240 source-disclosure queries across 5 patterns |
-
-**Update, 2026-06-17, measured after `bea5522`.** The stale-memory harness carried two measurement faults. It ran a hardcoded bench prompt rather than the production per-category prompt, and its scorer matched the old value as a substring, so a renamed entity that still echoes its old name counted as a miss. Both were fixed and the suite re-scored on the same 300-scenario fixture. Supersession on real transitions, where the old and the new fact were both stored with validity dates, measures 93.0 percent, 120 of 129, on gpt-4.1-mini at seed 42, unrouted. The residual is 9 prefix renames where the model answers with the old short form of a name. The other case, where only the superseded fact was ever stored and the engine should decline rather than answer, is not yet threaded through the harness clock and is not counted here. The 37.7 percent in the table is the pre-fix figure at `bea5522`, left in place so the earlier number stays visible.
-
-attribution is low for one specific, diagnosed reason. See the note below.
-
-### Calibration
-
-| Metric | Value |
-|---|---|
-| Accuracy / ECE / Brier | 87.2% / 0.100 / 0.117 (1,000 items) |
-| recall@K (AUPRC) | 0.917 (200 labeled clusters) |
-
-ECE (expected calibration error) measures how closely stated confidence tracks observed accuracy: 0.100 means confidence claims and outcomes agree within about 10 points across the calibration curve. recall@K measures retrieval quality against labeled-cluster ground truth, independent of the answer model.
-
-### Why attribution is low
-
-Both trace to one cause in the retrieval layer, not the answer model. When the same fact is asserted at different times (a country's capital changes, an officeholder changes), the deduplication step collapses the near-identical claims, and the engine can keep the earlier version while the current one never reaches retrieval. attribution then cites the wrong date. The fix is a recency-preserving exception in the deduplication comparator, so two claims that read alike but carry different validity dates are kept apart. It is in progress. This score is published as measured rather than scored around, because a memory engine that quietly hides its temporal blind spot is the opposite of what this project is for. The stale-memory number in the table was measured before the two harness fixes above and the re-measured figure is stated with them.
-
-## How to read these numbers
-
-These are single-config, unrouted, self-run scores, and the QA benchmarks measure a narrow slice of what a memory engine does. A few things worth knowing before comparing them to a leaderboard:
-
-- **Where we are honestly behind.** LOCOMO is retrieval-bound: a stronger answer model scores identically on it, and the systems above us genuinely retrieve better. Multi-hop and event-ordering are retrieval-completeness gaps, and the deduplication recency issue above is ours. These are published as they are.
-- **The answer model matters on some benchmarks and not others.** LOCOMO is model-insensitive; LongMemEval is the opposite, where a published system gained more than 10 points just by swapping its answer model. We run gpt-4.1-mini, the same model that ships, so the model-sensitive scores carry a small-model ceiling rather than a memory limit.
-- **Most wrong answers are retrieval hits the model fumbled.** On the harder cells the correct fact was retrieved and the answer model miscounted or misread it. That is an answer-model ceiling, not a memory miss.
-- **Judge and sample noise are real and measured.** The LLM judge varies by about 2.5 points; small categories of 8 to 16 questions swing 13 to 25 points on a single judgment. Treat gaps under 3 points between systems as noise.
-- **Leaderboards are not directly comparable.** Scores are self-reported across different answer-model backends with no independent verification, and the highest come from heavier retrieval orchestration. None of those systems publish a security or trust model.
-- **The benchmarks do not score what this engine is for.** Refusal-first safety, encryption at rest, tamper-evident audit, provenance, and calibration are the half of the system with no QA leaderboard, and that is where the strong numbers above live.
-
-## Quickstart
-
-Demiurge runs as one Docker container exposing an MCP endpoint and a localhost REST adapter on port 3100.
+## Quick start
 
 ```bash
-# 1. Configure
-cp .env.example .env
-#   DEMIURGE_API_KEY   bearer auth for the REST and MCP surface  (openssl rand -hex 32)
-#   DEMIURGE_DB_KEY    encryption-at-rest key, required in prod  (openssl rand -hex 32)
-#   OPENAI_API_KEY     answer and judge model (GPT-4.1-mini, GPT-4o-mini)
-#   trust-branching consensus defaults to OpenAI + Anthropic + Google;
-#   set those provider keys too, or switch to single-provider in .env.
-
-# 2. Run (binds 127.0.0.1:3100 only)
-docker compose up -d
-
-# 3. Health check
-curl -s localhost:3100/api/v1/health
+git clone https://github.com/Preston2012/demi.git
+cd demi
+bash scripts/setup.sh        # deps, build, and the BGE-small ONNX model
+# edit .env: DEMIURGE_API_KEY (min 32 chars), DEMIURGE_DB_KEY (openssl rand -hex 32)
+docker compose up
 ```
 
-REST, for a write and recall against localhost. Auth is a bearer token:
+Single container, one process, binds to localhost. Running from source (`npm start`) requires Node.js 24.7 or later; the Docker image brings its own runtime. Without the ONNX model, Demiurge falls back to lexical-only search.
+
+### Connect an MCP client
+
+Streamable HTTP is served at `/mcp` and takes the token in an `Authorization: Bearer` header. For example, with Claude Code:
 
 ```bash
-# store a claim (adjudicated by the write pipeline)
-curl -s localhost:3100/api/v1/memory \
-  -H "authorization: Bearer $DEMIURGE_API_KEY" \
-  -H "content-type: application/json" \
-  -d '{"user_id":"me","claim":"I prefer TypeScript"}'
-
-# recall
-curl -s localhost:3100/api/v1/memory/search \
-  -H "authorization: Bearer $DEMIURGE_API_KEY" \
-  -H "content-type: application/json" \
-  -d '{"user_id":"me","query":"what language do I prefer"}'
+claude mcp add demiurge --transport http https://your-domain.com/mcp \
+  --header "Authorization: Bearer YOUR_TOKEN"
 ```
 
-The MCP server is exposed by the same container. Point your MCP client at the container endpoint with the same bearer token. See `docs/` for the client config block.
+A token in the query string is accepted only when opening the SSE stream (`GET /sse?token=...`), for clients that cannot set headers; every other path needs the header, so tokens stay out of proxy logs. A client that can do neither needs a proxy that adds the header.
 
-## Status
+Give a model an `agent` credential, not the operator key.
 
-The core engine is built and running in production on the hardware described above. The deduplication recency-exception noted under product correctness is the active engine item. Answer-model routing exists in the codebase but is off by default; the product runs one model on every query, which is exactly what these benchmarks measure.
+## Security
 
-License: MIT.
+See [`SECURITY.md`](SECURITY.md) for the encrypted-store boundary, what still leaves in plaintext and why, and how to report a vulnerability.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
+
+A request, not a license term: please do not use this code or its documentation to train AI models.
+
+## Author
+
+**Preston Winters** · [@Preston2012](https://github.com/Preston2012)

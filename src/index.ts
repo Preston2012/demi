@@ -12,17 +12,16 @@ async function main(): Promise<void> {
   try {
     runtime = await boot();
   } catch (err) {
-    // boot() logs and rolls back any failure raised inside its own try block,
-    // but the flag-dependency, LLM-provider and webhook validations run BEFORE
-    // that block, so those throws arrive here having logged nothing. Write to
-    // stderr directly rather than through the logger, because loadConfig() can
-    // itself be the thing that failed. A bare exit code 1 with an empty log is
-    // the worst possible first run for a fresh clone.
-    const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`[FATAL] Boot failed: ${message}\n`);
-    if (process.env.LOG_LEVEL === 'debug' && err instanceof Error && err.stack) {
-      process.stderr.write(`${err.stack}\n`);
-    }
+    // boot() logs and rolls back the failures it catches itself, but its
+    // pre-flight refusals (no provider key, a flag dependency) throw before any
+    // of that runs. This catch used to assume they had been logged and swallow
+    // them, so `node dist/index.js` exited 1 printing only "Demiurge boot
+    // starting", and a refusal written to fail loudly failed silently. Every
+    // boot failure passes through here, so here is where it is named. Written
+    // to stderr directly: a logger transport that has not flushed before exit
+    // loses the one line an operator needs.
+    const reason = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[FATAL] boot failed: ${reason}\n`);
     process.exitCode = 1;
     return;
   }

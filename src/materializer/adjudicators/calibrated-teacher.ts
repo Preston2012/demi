@@ -15,9 +15,9 @@
  *
  * Failure mode (per design §5 + W3 doctrine): if the provider chain
  * exhausts, the adjudicator throws and the W3 materialize() wrapper
- * catches -> recordError(materializer.adjudicator_throw) -> fallback
- * accept with policy='fallback'. Availability over gating. The same
- * outcome applies if the response can't be parsed.
+ * catches -> recordError(materializer.adjudicator_throw) -> reject with
+ * policy='fallback', not cached (A9). The same outcome applies if the
+ * response can't be parsed, so a reply built to defeat it gets no accept.
  *
  * S76 W4 Track A amendment: `contradicts_existing` retrieval is wired
  * by the materializer. The adjudicator consumes `input.priorMemories`
@@ -150,8 +150,8 @@ export const calibratedTeacherAdjudicator: AdjudicatorFn = async (input) => {
       message: err instanceof Error ? err.message : String(err),
       tags: { source: 'calibrated-teacher', attempts: JSON.stringify(attempts) },
     });
-    // Surface as throw so W3 materialize() applies its fallback-accept
-    // policy with policy='fallback'. Availability over gating.
+    // Surface as throw so materialize() rejects with policy='fallback'
+    // and does not cache it (A9). A fallback is not an adjudication.
     throw err;
   }
 

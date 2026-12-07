@@ -13,15 +13,17 @@
  * Flag: EPISODES_ENABLED=true
  */
 
-import { v4 as uuid } from 'uuid';
+import { randomUUID as uuid } from 'node:crypto';
 import { onByDefault } from '../config/flag-defaults.js';
 import type Database from 'better-sqlite3-multiple-ciphers';
 import type { MemoryRecord } from '../schema/memory.js';
 import type { FactFacet } from './facets.js';
 import { encode, isInitialized } from '../embeddings/index.js';
 import { createLogger } from '../config.js';
+import { loggableContent } from '../config/content-capture.js';
 import { callLLM } from '../llm/client.js';
 import { getSharedCache } from '../cache/cache-store.js';
+import { notOwnerArchivedPredicate, trustedMemoryReadPredicate } from '../repository/read-eligibility.js';
 
 const log = createLogger('episodes');
 
@@ -150,11 +152,33 @@ function cosineSimilarity(a: number[], b: number[]): number {
 
 // --- LLM title/summary generation ---
 
+/** The model the title cache is keyed on. One source for the writer and for the purge below. */
+export function episodeTitleModel(): string {
+  return process.env.EPISODE_TITLE_MODEL || 'gpt-4o-mini';
+}
+
+/**
+ * T-605: drop the cached title and summary written from this claim set. The
+ * cache is keyed by a hash of subject and claims, so it cannot be searched for
+ * a removed claim; it can only be asked to forget the exact set an episode was
+ * built from. Best effort: the cache is a separate file that may be absent,
+ * and an entry under another model or an older claim text is not reachable
+ * from here (it can only be hit again by the identical claim set, which a
+ * removed memory has left).
+ */
+export function forgetEpisodeTitles(subject: string, claims: string[]): void {
+  try {
+    getSharedCache().deleteEpisodeTitle(subject, claims, episodeTitleModel());
+  } catch (err) {
+    log.debug({ err }, 'Episode title cache purge skipped');
+  }
+}
+
 /**
  * Generate episode title and summary via Haiku.
  * Falls back to deterministic generation if API is unavailable.
  */
-async function generateTitleAndSummary(
+export async function generateTitleAndSummary(
   subject: string,
   claims: string[],
   apiKey: string | undefined,
@@ -176,7 +200,7 @@ async function generateTitleAndSummary(
     return deterministicTitleSummary(subject, claims);
   }
 
-  const model = process.env.EPISODE_TITLE_MODEL || 'gpt-4o-mini';
+  const model = episodeTitleModel();
 
   // S71 T4: persistent cache check. The in-process LRU on callLLM helps
   // within a single bench run, but LME fires this hook 40-60x per question
@@ -244,7 +268,7 @@ function deterministicSummary(subject: string, claims: string[]): string {
   return `${subject} - ${claims.length} related facts: ${claims.slice(0, 2).join('; ')}`.slice(0, 200);
 }
 
-function deterministicTitleSummary(subject: string, claims: string[]): { title: string; summary: string } {
+export function deterministicTitleSummary(subject: string, claims: string[]): { title: string; summary: string } {
   return {
     title: deterministicTitle(subject, claims),
     summary: deterministicSummary(subject, claims),
@@ -290,6 +314,24 @@ function insertEpisodeVec(db: Database.Database, id: string, embedding: number[]
   ).run(id, new Float32Array(embedding));
 }
 
+/**
+ * The ids, of these, that the reader would still render: not deleted, trusted and
+ * not rejected, and valid now (the predicate getEpisodeFactClaims applies).
+ */
+function eligibleMemberIds(db: Database.Database, ids: string[], userId: string): Set<string> {
+  const nowIso = new Date().toISOString();
+  const out = new Set<string>();
+  const stmt = db.prepare(
+    `SELECT 1 AS ok FROM memories m
+     WHERE m.id = @id AND m.user_id = @userId AND m.deleted_at IS NULL
+       AND ${trustedMemoryReadPredicate('m')}
+       AND ${notOwnerArchivedPredicate('m')}
+       AND (m.invalid_at IS NULL OR m.invalid_at > @nowIso)`,
+  );
+  for (const id of ids) if (stmt.get({ id, userId, nowIso })) out.add(id);
+  return out;
+}
+
 // --- Main builder ---
 
 /**
@@ -308,19 +350,21 @@ export async function buildEpisodes(
   // Load facts and facets
   const facts: FactWithFacet[] = [];
   for (const fid of factIds) {
-    const row = db.prepare('SELECT * FROM memories WHERE id = ? AND deleted_at IS NULL').get(fid) as
-      | Record<string, unknown>
-      | undefined;
+    // S310: tenant-qualified. The ids come from getBySubject for this same
+    // userId, so the predicate never drops a fact the caller meant; without it
+    // the B2 boundary (Packet J) refuses the statement and, before S310, the
+    // ingest catch swallowed that refusal and every ingest built no episodes.
+    const row = db
+      .prepare('SELECT * FROM memories WHERE id = ? AND user_id = ? AND deleted_at IS NULL')
+      .get(fid, userId) as Record<string, unknown> | undefined;
     if (!row) continue;
     const facet = db.prepare('SELECT * FROM fact_facets WHERE fact_id = ?').get(fid) as
-      | Record<string, unknown>
-      | undefined;
+      Record<string, unknown> | undefined;
     if (!facet) continue;
 
     // Minimal record reconstruction for embedding lookup
     const embedding = db.prepare('SELECT embedding FROM memories_vec WHERE id = ?').get(fid) as
-      | { embedding: Float32Array }
-      | undefined;
+      { embedding: Float32Array } | undefined;
 
     facts.push({
       record: {
@@ -360,16 +404,51 @@ export async function buildEpisodes(
   for (const [subject, subjectFacts] of bySubject) {
     const clusters = clusterFacts(subjectFacts);
 
-    for (const cluster of clusters) {
+    for (let cluster of clusters) {
       // Coherence check
       const embeddings = cluster.map((f) => f.record.embedding);
       if (!checkCoherence(embeddings)) {
-        log.debug({ subject, clusterSize: cluster.length }, 'Cluster failed coherence check, skipping');
+        log.debug(
+          { ...loggableContent('subject', subject), clusterSize: cluster.length },
+          'Cluster failed coherence check, skipping',
+        );
         continue;
       }
 
+      // T-909: members that stopped being eligible after the fact list was read
+      // (archived, rejected, deleted) leave before the title model sees the claims,
+      // so their text is never sent to a provider or written to the title cache.
+      // The recheck after the call still covers a change during the call.
+      const beforeCall = eligibleMemberIds(
+        db,
+        cluster.map((f) => f.record.id),
+        userId,
+      );
+      if (beforeCall.size !== cluster.length) {
+        cluster = cluster.filter((f) => beforeCall.has(f.record.id));
+        if (cluster.length === 0) continue;
+      }
+
       const claims = cluster.map((f) => f.record.claim);
-      const { title, summary } = await generateTitleAndSummary(subject, claims, apiKey);
+      let { title, summary } = await generateTitleAndSummary(subject, claims, apiKey);
+
+      // T-605: the model call above is a window in which a member can be rejected or
+      // deleted, and an episode not yet written is invisible to the removal's rebuild.
+      // Re-read the members under the reader's predicate here, with no await between
+      // this check and the inserts below, and build from the ones still eligible.
+      const eligibleIds = eligibleMemberIds(
+        db,
+        cluster.map((f) => f.record.id),
+        userId,
+      );
+      if (eligibleIds.size !== cluster.length) {
+        cluster = cluster.filter((f) => eligibleIds.has(f.record.id));
+        if (cluster.length === 0) continue;
+        ({ title, summary } = deterministicTitleSummary(
+          subject,
+          cluster.map((f) => f.record.claim),
+        ));
+      }
 
       // Compute timeframe
       const times = cluster
@@ -408,26 +487,31 @@ export async function buildEpisodes(
       if (isInitialized()) {
         try {
           const summaryEmbedding = await encode(summary);
-          insertEpisodeVec(db, episodeId, summaryEmbedding);
+          // A removal during the embed rebuilds this episode (it is written by now) and
+          // changes its summary; this vector would then embed text that is gone.
+          const current = db
+            .prepare('SELECT summary FROM episodes WHERE id = ? AND user_id = ?')
+            .get(episodeId, userId) as { summary: string } | undefined;
+          if (current && current.summary === summary) insertEpisodeVec(db, episodeId, summaryEmbedding);
         } catch (err) {
           log.warn({ episodeId, err }, 'Failed to embed episode summary');
         }
       }
 
       episodes.push(episode);
-      log.debug({ episodeId, subject, title, factCount: cluster.length }, 'Episode created');
+      // B6: the title is written from the claims, and the subject names them.
+      log.debug(
+        {
+          episodeId,
+          ...loggableContent('subject', subject),
+          ...loggableContent('title', title),
+          factCount: cluster.length,
+        },
+        'Episode created',
+      );
     }
   }
 
   log.info({ episodeCount: episodes.length, inputFacts: factIds.length }, 'Episode building complete');
   return episodes;
-}
-
-/**
- * Build episodes for all facts in the database (benchmark backfill).
- */
-export async function buildAllEpisodes(db: Database.Database, apiKey: string | undefined): Promise<Episode[]> {
-  const rows = db.prepare('SELECT id FROM memories WHERE deleted_at IS NULL').all() as { id: string }[];
-  const factIds = rows.map((r) => r.id);
-  return buildEpisodes(db, factIds, apiKey);
 }

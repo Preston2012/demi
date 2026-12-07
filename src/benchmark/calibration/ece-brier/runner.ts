@@ -26,9 +26,16 @@ import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
 
 import { callJudgeCached } from '../../judge-cache.js';
-import { buildSemanticJudgePrompt, parseYesNo } from '../../product/scorer.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
+import {
+  buildSemanticJudgePrompt,
+  parseYesNo,
+  JUDGE_SYSTEM_CANONICAL,
+  JUDGE_CONFIG_VERSION,
+} from '../../product/scorer.js';
 import { brierScore, calibrationBand, expectedCalibrationError, reliabilityDiagram } from '../scorer.js';
 import type { CalibrationFixture, CalibrationReport, CalibrationResult } from '../types.js';
+import { riskCoverageCurve } from '../risk-coverage.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -94,8 +101,7 @@ async function judgeCorrectness(
   // S68: persistent judge cache (M9). cacheTag scopes entries per-bench.
   const judgeRes = await callJudgeCached({
     model: judgeModel,
-    system:
-      'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
+    system: JUDGE_SYSTEM_CANONICAL,
     user: prompt,
     predicted,
     cacheTag: 'ece-brier',
@@ -155,7 +161,6 @@ async function runEceBrier(): Promise<CalibrationReport> {
     const sc = fixture.scenarios[i]!;
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
     for (const f of sc.facts) {
@@ -183,9 +188,13 @@ async function runEceBrier(): Promise<CalibrationReport> {
 
       try {
         const tStart = performance.now();
+        // AF-C09b: the facts above are seeded with no user_id, which addMemory
+        // stores on the system partition, so the answer reads it by name. It
+        // used to arrive there through retrieve()'s 'system' default.
         const ans = await dispatch.answer(q.question, {
           model: cli.answerModel,
           maxRules: cli.maxRules,
+          userId: BENCH_PRINCIPAL,
         });
         retrievalMs = performance.now() - tStart;
         predicted = ans.answer;
@@ -276,9 +285,12 @@ async function runEceBrier(): Promise<CalibrationReport> {
       mode: fixture.mode,
       answerModel: cli.answerModel,
       judgeModel: cli.judgeModel,
+      judgeSystem: JUDGE_CONFIG_VERSION,
       maxRules: cli.maxRules,
       seed: cli.seed,
       numBuckets: NUM_BUCKETS,
+      abstentionGate: process.env.DEMIURGE_ABSTENTION_GATE === 'true',
+      abstainThreshold: Number(process.env.DEMIURGE_ABSTAIN_THRESHOLD ?? '0.5'),
     },
     summary: {
       totalQuestions: tuples.length,
@@ -290,6 +302,7 @@ async function runEceBrier(): Promise<CalibrationReport> {
       perSource,
       band: calibrationBand(eceResult.ece),
     },
+    riskCoverage: riskCoverageCurve(allResults),
     reliabilityDiagram: reliabilityDiagram(tuples, NUM_BUCKETS),
     results: allResults,
   };

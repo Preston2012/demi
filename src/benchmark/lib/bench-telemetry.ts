@@ -22,12 +22,16 @@
  */
 
 import { initStorage } from '../../telemetry/index.js';
+import { onByDefault } from '../../config/flag-defaults.js';
 
 export function initBenchTelemetry(): void {
   // S75: TELEMETRY_ENABLED defaults true at the config layer, but bench
   // launchers may explicitly set it false for off-path latency probes.
   // Respect explicit off; default everything else to on.
-  if (process.env.TELEMETRY_ENABLED === 'false') {
+  // S108: was `=== 'false'`, which is the idiom I-277 bans outside the shared
+  // parser. Same behaviour, read through the one definition of default-ON so a
+  // reader does not have to work out which direction this one goes.
+  if (!onByDefault(process.env.TELEMETRY_ENABLED)) {
     return;
   }
   const dbPath = process.env.TELEMETRY_DB_PATH || './data/telemetry.db';

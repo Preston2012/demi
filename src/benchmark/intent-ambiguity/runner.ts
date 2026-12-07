@@ -20,6 +20,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 import { callLLM } from '../llm-caller.js';
 import { FixtureSchema, type Scenario, type Fact } from './schema.js';
 import { judgeAnswer, disambiguationRate } from './judge.js';
+import { BENCH_PRINCIPAL } from '../principal.js';
 
 const ANSWER_MODEL = 'gpt-4.1-mini';
 const ANSWER_PROMPT =
@@ -118,7 +119,6 @@ async function runScenario(scenario: Scenario, config: Record<string, unknown>):
   const cfg = { ...config, dbPath: ':memory:' } as any;
   const repo = new SqliteMemoryRepository(cfg);
   await repo.initialize();
-  await repo.setMetadata('last_activity', new Date().toISOString());
   const dispatch = createCoreDispatch(repo, cfg);
 
   const factsByRecordId = new Map<string, Fact>();
@@ -140,7 +140,7 @@ async function runScenario(scenario: Scenario, config: Record<string, unknown>):
   for (const q of scenario.questions) {
     const totalStart = performance.now();
     const retrievalStart = performance.now();
-    const searchResult = await dispatch.search(q.question, 25);
+    const searchResult = await dispatch.search(q.question, 25, undefined, BENCH_PRINCIPAL);
     const retrievalMs = performance.now() - retrievalStart;
 
     const prompt = `${ANSWER_PROMPT}\n\nContext:\n${searchResult.contextText}`;

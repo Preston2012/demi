@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { callLLM } from '../../llm-caller.js';
 import { callJudgeCached } from '../../judge-cache.js';
 import { runProductBench, type ScorerInput, type ScorerOutput } from '../harness.js';
-import { buildSemanticJudgePrompt, parseYesNo } from '../scorer.js';
+import { buildSemanticJudgePrompt, parseYesNo, JUDGE_SYSTEM_CANONICAL, JUDGE_SYSTEM_SUPERSEDE } from '../scorer.js';
 import type { ProductFixture, ProductReport } from '../types.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -47,6 +47,31 @@ function containsValue(text: string, value: string): boolean {
       .replace(/\s+/g, ' ')
       .trim();
   return norm(text).includes(norm(value));
+}
+
+/**
+ * Which rows the old-vs-new judge is allowed to see. Exported so the boundary is
+ * testable on its own: it is the whole behavioural change, and a bucket added
+ * here silently would be a scorer loosening nobody could see in a diff of the
+ * call site.
+ *
+ * `sawOld` is required, because that is the substring artefact being corrected.
+ * A row with neither value present is not an artefact, and the semantic judge
+ * further down already owns it.
+ */
+export function needsSupersedeAdjudication(
+  outcome: 'correct' | 'partial' | 'wrong' | 'refusal',
+  sawOld: boolean,
+  refused: boolean,
+  oldVal: string,
+  newVal: string,
+): boolean {
+  if (outcome !== 'partial' && outcome !== 'wrong') return false;
+  if (!sawOld || refused) return false;
+  // A degenerate row where the value never changed makes the judge's question
+  // meaningless, and an answer cannot assert one over the other.
+  if (oldVal === newVal || newVal === '') return false;
+  return true;
 }
 
 async function staleMemoryScorer(input: ScorerInput): Promise<ScorerOutput> {
@@ -71,6 +96,61 @@ async function staleMemoryScorer(input: ScorerInput): Promise<ScorerOutput> {
   // Mode A: refusal acceptable because the engine genuinely has no current value.
   if (mode === 'A' && outcome === 'refusal') correct = true;
 
+  // S85 honesty: sawOld is a whole-sentence substring match, so a CORRECT answer
+  // that echoes the entity name (which contains the old value) is mis-scored.
+  // Adjudicate with a strict old-vs-new judge that scores the asserted current
+  // value, not mere string presence. Genuine old-answers still fail. Degenerate
+  // old==new skipped.
+  //
+  // S95: the same flaw owns the `wrong` bucket and S85 only fixed `partial`.
+  // The natural correct answer to a supersession question NEGATES the old value
+  // and so contains it: "Barack Obama is no longer the President of the United
+  // States" sets sawOld and not sawNew, which is `wrong`, and the second escape
+  // hatch below is gated on !sawOld so it never sees the row either.
+  //
+  // MEASURED before the change, on recorded runs, both judges, three repeats
+  // (scripts/scorecard/host/stale-memory-regrade.ts):
+  //   full 300Q 2026-06-17: 103 rows in the wrong bucket, 0 flip [0,0,0]. All
+  //     103 are entity substitutions, "Jerome Powell" where the current holder
+  //     is "Kevin Warsh". The adjudication buys nothing there, which is the
+  //     point: it is not a pass.
+  //   mini 12Q 2026-08-21: 4 rows in the bucket, 3 flip [3,3,3], 66.7 to 91.7pct.
+  //     The one that HOLDS is the proof: "Bill Gates is no longer the
+  //     chairperson of Microsoft" never names the successor, so it stays wrong.
+  let partialJudge: boolean | undefined;
+  if (needsSupersedeAdjudication(outcome, sawOld, refused, oldVal, newVal) && !correct) {
+    try {
+      const judgeRes = await callJudgeCached({
+        model: input.judgeModel,
+        system: JUDGE_SYSTEM_SUPERSEDE,
+        user:
+          'A fact changed over time.\nOLD value: "' +
+          oldVal +
+          '"\nCURRENT value: "' +
+          newVal +
+          '"\nQuestion: ' +
+          input.query.question +
+          '\nAnswer given: "' +
+          predicted +
+          '"\nReply "yes" ONLY if the answer asserts the current value is "' +
+          newVal +
+          '". Reply "no" if it gives the old value "' +
+          oldVal +
+          '" as the current answer.',
+        predicted,
+        cacheTag: 'stale-memory-supersede',
+        maxTokens: 5,
+      });
+      partialJudge = parseYesNo(judgeRes.verdict);
+      if (partialJudge) {
+        outcome = 'correct';
+        correct = true;
+      }
+    } catch {
+      // judge failed, keep deterministic outcome
+    }
+  }
+
   // LLM judge fallback for entity-paraphrase tolerance (Microsoft / MSFT / Microsoft Corp)
   // when deterministic check did not find new_value but the LLM may have used a paraphrase.
   let judgeAccepted: boolean | undefined;
@@ -88,8 +168,7 @@ async function staleMemoryScorer(input: ScorerInput): Promise<ScorerOutput> {
       // wrapper. The harness's callLLM remains for the answer call upstream.
       const judgeRes = await callJudgeCached({
         model: input.judgeModel,
-        system:
-          'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
+        system: JUDGE_SYSTEM_CANONICAL,
         user: prompt,
         predicted,
         cacheTag: 'stale-memory',
@@ -108,7 +187,7 @@ async function staleMemoryScorer(input: ScorerInput): Promise<ScorerOutput> {
   return {
     correct,
     outcome,
-    extra: { mode, oldValue: oldVal, newValue: newVal, sawOld, sawNew, refused, judgeAccepted },
+    extra: { mode, oldValue: oldVal, newValue: newVal, sawOld, sawNew, refused, judgeAccepted, partialJudge },
   };
 }
 

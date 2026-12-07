@@ -53,7 +53,7 @@ export function isRejectionCode(code: string): code is ReasonCode {
 let _cachedDefs: string | null = null;
 
 /**
- * Read the markdown definitions once and cache. The file is shipped under
+ * Read the markdown definitions once and cache. The file is deployed under
  * `data/track-a-eval/reason-code-definitions.md` and is treated as
  * read-only data at runtime.
  */

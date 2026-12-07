@@ -35,7 +35,10 @@ import { ScorecardError } from './types.js';
  */
 const BENCH_PREFIXES: Array<{ prefix: string; bench: KnownBenchPrefix }> = [
   { prefix: 'security-frame-inject', bench: 'security-frame-inject' },
+  { prefix: 'stale-memory', bench: 'stale-memory' },
   { prefix: 'longmemeval', bench: 'longmemeval' },
+  { prefix: 'attribution', bench: 'attribution' },
+  { prefix: 'paraphrase', bench: 'paraphrase' },
   { prefix: 'ece-brier', bench: 'ece-brier' },
   { prefix: 'clonemem', bench: 'clonemem' },
   { prefix: 'dialsim', bench: 'dialsim' },
@@ -52,7 +55,14 @@ const SKIP_BENCHES: Record<string, string> = {
   recall: 'cluster-shaped (no per-question results array); retrieval-recall section is v2 (spec §9)',
 };
 
-function detectBench(filename: string): KnownBenchPrefix | null {
+/**
+ * S95: exported so a caller that is about to WRITE a result file can ask
+ * whether the name it chose will load again, before it spends anything. The
+ * round-trip check after a classify run already catches a bad name, but it
+ * catches it after the judge calls are paid for. This is the same question,
+ * asked early.
+ */
+export function detectBench(filename: string): KnownBenchPrefix | null {
   for (const { prefix, bench } of BENCH_PREFIXES) {
     if (filename.startsWith(prefix)) return bench;
   }

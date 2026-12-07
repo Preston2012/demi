@@ -9,12 +9,14 @@ export {
   readRecoveryBundle,
   BundleFormatError,
   BundleDecryptError,
+  BundleKeyMismatchError,
   BUNDLE_MAGIC,
   MIN_PASSPHRASE_LEN,
   type RecoveryBundleContents,
   type WriteBundleOpts,
   type WriteBundleResult,
   type ReadBundleOpts,
+  type BundleKeyProblem,
 } from './bundle.js';
 
 export {

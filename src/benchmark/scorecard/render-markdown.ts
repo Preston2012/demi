@@ -12,20 +12,50 @@ import { verdictClass } from './analysis.js';
 function pct(x: number): string {
   return `${(100 * x).toFixed(1)}%`;
 }
+/** S94: a null rate was never measured. It renders as n/a, never as 0.0%. */
+function pctOrNa(x: number | null): string {
+  return x === null ? 'n/a' : pct(x);
+}
+function num2(x: number | null): string {
+  return x === null ? '-' : x.toFixed(2);
+}
 function ms(x: number | null): string {
   return x === null ? '-' : `${Math.round(x)}`;
 }
-function flag(pass: boolean): string {
+function flag(pass: boolean | null): string {
+  // S91: null is NOT MEASURED, and must not render as a pass or a fail.
+  if (pass === null) return 'n/a';
   return pass ? '✅' : '❌';
 }
 
-const STAT_HEADER = '| cell | n | acc | abstain | wrong | ret p50 | ret p95 | tot p50 | tot p95 |';
-const STAT_SEP = '|---|--:|--:|--:|--:|--:|--:|--:|--:|';
+// S91: `wrong` stays first among the failure columns so the historical read is
+// unchanged, then the three columns that partition it. `unclas` is rendered
+// even when zero: it is the column that says whether `contra` means anything.
+const STAT_HEADER =
+  '| cell | n | acc | abstain | wrong | contra | incompl | unclas | conf-cov | wrong+conf | ret p50 | ret p95 | tot p50 | tot p95 |';
+const STAT_SEP = '|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|';
 
 function statRow(label: string, s: CellStats): string {
-  return `| ${label} | ${s.n} | ${pct(s.accuracy)} | ${pct(s.abstention_rate)} | ${pct(s.wrong_rate)} | ${ms(
-    s.retrieval_ms_p50,
-  )} | ${ms(s.retrieval_ms_p95)} | ${ms(s.total_ms_p50)} | ${ms(s.total_ms_p95)} |`;
+  return `| ${label} | ${s.n} | ${pct(s.accuracy)} | ${pct(s.abstention_rate)} | ${pct(s.wrong_rate)} | ${pct(
+    s.wrong_confident_rate,
+  )} | ${pct(s.incomplete_rate)} | ${pct(s.unclassified_rate)} | ${pct(s.confidence_coverage)} | ${pctOrNa(
+    s.wrong_and_confident_rate,
+  )} | ${ms(s.retrieval_ms_p50)} | ${ms(s.retrieval_ms_p95)} | ${ms(s.total_ms_p50)} | ${ms(s.total_ms_p95)} |`;
+}
+
+/** S94: the separation read. Two equal means confidence cannot gate anything. */
+function confidenceRow(label: string, s: CellStats): string {
+  return `| ${label} | ${s.n} | ${pct(s.confidence_coverage)} | ${num2(s.mean_confidence_correct)} | ${num2(
+    s.mean_confidence_wrong,
+  )} | ${pctOrNa(s.wrong_and_confident_rate)} | ${pctOrNa(s.contradicted_and_confident_rate)} |`;
+}
+
+export function confidenceTable(title: string, cells: NamedCell[]): string {
+  if (cells.length === 0) return `### ${title}\n\n_(no rows)_\n`;
+  const header = '| cell | n | conf-cov | mean conf (correct) | mean conf (wrong) | wrong+conf | contra+conf |';
+  const sep = '|---|--:|--:|--:|--:|--:|--:|';
+  const rows = cells.map((c) => confidenceRow(c.label, c.stats)).join('\n');
+  return `### ${title}\n\n${header}\n${sep}\n${rows}\n`;
 }
 
 function table(title: string, cells: NamedCell[]): string {
@@ -54,11 +84,19 @@ export function renderMarkdown(report: ScorecardReport): string {
     `generated: ${report.generated_at}  |  records: ${report.total_records}  |  benches: ${report.benches.join(', ')}`,
   );
   out.push(
-    `classifier: \`${report.classifier_hash.slice(0, 12)}\` (unified taxonomy stamped; may differ from the recorded \`5acffcf\` labels)  |  correct-threshold: ${report.correct_threshold}`,
+    `classifier: \`${report.classifier_hash.slice(0, 12)}\` (unified taxonomy stamped; may differ from the recorded \`5acffcf\` labels)  |  correct-threshold: ${report.correct_threshold}  |  confident-threshold: ${report.confident_threshold}`,
   );
   out.push('');
   out.push(
     '> READ-ONLY reporting overlay. LOCOMO numeric category → label mapping is asserted from the runner methodology block. Adversarial benches (BEAM) read high on abstention/wrong by design, every target is reported per-bench so no adversarial bench masks the real-distribution read.',
+  );
+  out.push('');
+  out.push(
+    '> S91 OUTCOME SPLIT. `wrong` is the LEGACY column and is NOT the hallucination rate: it counts every answer under the coverage threshold, so a truthful-but-partial answer is in it. It is preserved bit-for-bit so historical baselines stay comparable, and it equals `contra` + `incompl` + `unclas`. `contra` is the contradiction rate: the answer asserted something the gold facts contradict. `unclas` is not-correct answers with NO contradiction verdict recorded; where it is non-zero, `contra` is a FLOOR, not a rate, and its target renders as NOT MEASURED.',
+  );
+  out.push('');
+  out.push(
+    '> S94 CONFIDENCE. The column formerly headed `w-conf` was named wrong-and-confident but carried NO confidence term; it is the contradiction rate and is now headed `contra`. The joint metric is `wrong+conf`: wrong AND confidence at or above the stated confident-threshold. `conf-cov` is the share of rows that recorded a confidence at all, and below 100% every joint number is a FLOOR, because a row with no confidence cannot be counted as confident. n/a means the cell recorded no confidence at all and the joint rate was never measured.',
   );
   out.push('');
 
@@ -69,7 +107,8 @@ export function renderMarkdown(report: ScorecardReport): string {
   out.push('|---|---|--:|--:|:--:|');
   for (const t of report.targets) {
     const thr = t.metric === 'abstention_rate' ? '≤ 20%' : '< 1%';
-    out.push(`| ${t.metric} | ${t.scope} | ${pct(t.value)} | ${thr} | ${flag(t.pass)} |`);
+    const note = t.note ? ` ${t.note}` : '';
+    out.push(`| ${t.metric} | ${t.scope} | ${pct(t.value)} | ${thr} | ${flag(t.pass)}${note} |`);
   }
   out.push('');
 
@@ -88,6 +127,7 @@ export function renderMarkdown(report: ScorecardReport): string {
   out.push(table('Multi-hop drill (multi-hop + temporal-multi-hop)', report.multihop_drill));
   out.push(table('Single-hop drill', report.singlehop_drill));
   out.push(table('Hallucination drill (answered-and-wrong concentration)', report.hallucination_drill));
+  out.push(confidenceTable('Confidence separation (S94: can the signal gate anything?)', report.per_bench));
   out.push(table('CloneMem question_type drill (counterfactual = tracked regression)', report.clonemem_question_type));
 
   // ---- ABSTENTION ----
@@ -200,6 +240,36 @@ export function renderVarianceMarkdown(variance: VarianceReport): string {
     out.push('|---|---|---|--:|--:|');
     for (const nr of variance.needs_repeats) {
       out.push(`| ${nr.bench} | ${nr.qtier} | \`${nr.fingerprint.slice(0, 10)}\` | ${nr.n_have} | ${nr.n_needed} |`);
+    }
+  }
+  out.push('');
+
+  // ---- excluded runs ----
+  //
+  // S103: an exclusion with no reader is an unexplained smaller n, and a
+  // smaller n with no reason is indistinguishable from a cell nobody ran. That
+  // ambiguity is the same shape as the defect the exclusion exists to fix, so
+  // the artefact says what was dropped and why, every run.
+  out.push('## Excluded runs (harness failures, dropped from sigma)');
+  out.push('');
+  if (variance.excluded_runs.length === 0) {
+    out.push('_(no run was excluded: every archived run in every group is reportable)_');
+  } else {
+    out.push(
+      `${variance.excluded_runs.length} run(s) were dropped from the sigma above. ` +
+        'They are not scores. A group whose runs were all excluded reports sigma unknown ' +
+        'in the section above rather than sigma zero.',
+    );
+    out.push('');
+    out.push('| bench | qtier | fingerprint | run | q | reason |');
+    out.push('|---|---|---|---|--:|---|');
+    for (const x of variance.excluded_runs) {
+      // The file, not just commit@date: the five archived LOCOMO failures share
+      // both, so a commit-only column renders five identical rows and reads as a
+      // rendering bug rather than five separate runs.
+      const file = x.file.slice(x.file.lastIndexOf('/') + 1);
+      const run = `${file} (${x.commit.slice(0, 7)})`;
+      out.push(`| ${x.bench} | ${x.qtier} | \`${x.fingerprint.slice(0, 10)}\` | ${run} | ${x.n} | ${x.reason} |`);
     }
   }
   out.push('');

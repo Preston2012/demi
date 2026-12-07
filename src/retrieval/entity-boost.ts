@@ -42,16 +42,20 @@ export function computeEntityBoosts(
   if (deduped.length === 0) return boosts;
 
   const stmt = db.prepare(
-    `SELECT memory_id, COUNT(*) OVER (PARTITION BY entity_text) AS num_linked
+    `SELECT memory_id, is_primary, COUNT(*) OVER (PARTITION BY entity_text) AS num_linked
      FROM entity_index WHERE entity_text = ? AND user_id = ?`,
   );
 
   for (const ent of deduped) {
-    const rows = stmt.all(ent, userId) as Array<{ memory_id: string; num_linked: number }>;
+    const rows = stmt.all(ent, userId) as Array<{ memory_id: string; is_primary: number; num_linked: number }>;
     for (const r of rows) {
       const n = Math.max(r.num_linked, 1);
       const att = 1.0 / (1.0 + 0.001 * Math.pow(n - 1, 2));
-      const boost = 1.0 * config.boostWeight * att;
+      // S86: a memory ABOUT the entity (primary row) is categorically more
+      // about it than one that mentions it in passing. This is the Mem0
+      // formula's sim term, previously a constant 1.0 for every row.
+      const sim = r.is_primary ? 1.0 : 0.5;
+      const boost = sim * config.boostWeight * att;
       const prev = boosts.get(r.memory_id) ?? 0;
       if (boost > prev) boosts.set(r.memory_id, boost);
     }

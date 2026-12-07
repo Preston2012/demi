@@ -1,10 +1,10 @@
+import { SCRIPT_PRINCIPAL } from './principal.js';
 /**
  * S49 diagnostic: verify bi-temporal supersession fires correctly on write side.
  * Stores Acme job, then Globex job (newer validFrom), inspects:
  *   - response.supersedes, should contain Acme's ID
  *   - DB invalid_at column on Acme, should be 2024-06-01T00:00:00Z
  */
-import { performance } from 'node:perf_hooks';
 
 async function main() {
   process.env.TEST_MODE = 'true';
@@ -62,14 +62,14 @@ async function main() {
   }
 
   console.log('\n--- Retrieval test: "Where does the user work?" ---');
-  const search = await dispatch.search('Where does the user work?', 10);
+  const search = await dispatch.search('Where does the user work?', 10, undefined, SCRIPT_PRINCIPAL);
   console.log(`  retrieved ${(search as any).raw?.candidates?.length ?? 0} candidates`);
   console.log(`  query type: ${(search as any).raw?.queryType ?? 'unknown'}`);
   console.log('  context preview:');
   console.log('    ' + ((search as any).contextText ?? '').split('\n').slice(0, 3).join('\n    '));
 
   console.log('\n--- Retrieval test: "Where does the user currently work?" ---');
-  const search2 = await dispatch.search('Where does the user currently work?', 10);
+  const search2 = await dispatch.search('Where does the user currently work?', 10, undefined, SCRIPT_PRINCIPAL);
   console.log(`  retrieved ${(search2 as any).raw?.candidates?.length ?? 0} candidates`);
   console.log(`  query type: ${(search2 as any).raw?.queryType ?? 'unknown'}`);
   console.log('  context preview:');

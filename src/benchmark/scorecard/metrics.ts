@@ -22,6 +22,11 @@ import { isMultiHop, isSingleHop, isTemporal, temporalSub, buildDivergenceReport
 
 export const ABSTENTION_TARGET = 0.2;
 export const WRONG_TARGET = 0.01;
+/** S91: the refusal-first product target moves onto the metric that actually
+ *  means "hallucinated". Same numeric bar as the legacy wrong_rate target; the
+ *  difference is that this one counts only answers that assert something false,
+ *  not answers that are merely incomplete. */
+export const WRONG_CONFIDENT_TARGET = 0.01;
 
 /** Linear-interpolation percentile over a value list (0 <= p <= 1). */
 function percentile(values: number[], p: number): number | null {
@@ -40,18 +45,57 @@ function mean(values: number[]): number | null {
   return values.reduce((a, b) => a + b, 0) / values.length;
 }
 
+/**
+ * S94: the confidence cutoff for the joint metrics, fixed and exported.
+ *
+ * Fixed rather than configurable on purpose. A rate whose threshold moves per
+ * run is not comparable across runs, and this number is meant to be tracked.
+ * The sweep across other cutoffs belongs in the confidence probe, which is a
+ * diagnostic, not a tracked metric. 0.90 is the value the codification note
+ * named (brain memory on the uncomputable joint metric, 2026-08-15).
+ */
+export const CONFIDENT_THRESHOLD = 0.9;
+
 /** Core metric bundle for a slice of records. */
 export function cellStats(records: NormalizedRecord[]): CellStats {
   const n = records.length;
   let answeredCorrect = 0;
   let abstained = 0;
   let wrong = 0;
+  let contradicted = 0;
+  let incomplete = 0;
+  let unclassified = 0;
+  let overAnswer = 0;
+  // S94 confidence accumulators. `withConfidence` is the denominator that says
+  // whether any of the three joint numbers mean anything.
+  let withConfidence = 0;
+  let wrongAndConfident = 0;
+  let contradictedAndConfident = 0;
+  const confCorrect: number[] = [];
+  const confWrong: number[] = [];
   const ret: number[] = [];
   const tot: number[] = [];
   for (const r of records) {
     if (r.abstained) abstained++;
     else if (r.correct) answeredCorrect++;
     if (r.wrong) wrong++;
+    // S91: the outcome split. These three partition `wrong` exactly, so
+    // wrong_rate stays the sum and no historical comparison shifts.
+    if (r.outcome === 'contradicted') contradicted++;
+    else if (r.outcome === 'incomplete') incomplete++;
+    else if (r.outcome === 'unclassified') unclassified++;
+    else if (r.outcome === 'over_answer') overAnswer++;
+    if (r.confidence !== null) {
+      withConfidence++;
+      const isConfident = r.confidence >= CONFIDENT_THRESHOLD;
+      if (r.wrong) {
+        confWrong.push(r.confidence);
+        if (isConfident) wrongAndConfident++;
+      } else if (r.correct && !r.abstained) {
+        confCorrect.push(r.confidence);
+      }
+      if (r.outcome === 'contradicted' && isConfident) contradictedAndConfident++;
+    }
     if (r.retrieval_ms !== null) ret.push(r.retrieval_ms);
     if (r.total_ms !== null) tot.push(r.total_ms);
   }
@@ -60,6 +104,17 @@ export function cellStats(records: NormalizedRecord[]): CellStats {
     accuracy: n ? answeredCorrect / n : 0,
     abstention_rate: n ? abstained / n : 0,
     wrong_rate: n ? wrong / n : 0,
+    wrong_confident_rate: n ? contradicted / n : 0,
+    incomplete_rate: n ? incomplete / n : 0,
+    unclassified_rate: n ? unclassified / n : 0,
+    over_answer_rate: n ? overAnswer / n : 0,
+    confidence_coverage: n ? withConfidence / n : 0,
+    // Null, not zero, when nothing was measured. A zero here would read as the
+    // public target being met by a run that never recorded a confidence.
+    wrong_and_confident_rate: withConfidence === 0 || n === 0 ? null : wrongAndConfident / n,
+    contradicted_and_confident_rate: withConfidence === 0 || n === 0 ? null : contradictedAndConfident / n,
+    mean_confidence_correct: mean(confCorrect),
+    mean_confidence_wrong: mean(confWrong),
     retrieval_ms_p50: percentile(ret, 0.5),
     retrieval_ms_p95: percentile(ret, 0.95),
     retrieval_ms_mean: mean(ret),
@@ -129,8 +184,24 @@ export interface ComputeReportOptions {
   divergence?: DivergenceReport;
 }
 
-/** Evaluate the two product targets for a labelled slice. */
+/** Evaluate the product targets for a labelled slice. */
 function targetEvals(scope: string, stats: CellStats): TargetEval[] {
+  // S91: wrong_confident_rate is only a claim when every not-correct answer in
+  // the slice carries a judge verdict. With unclassified records present the
+  // count is a floor, not a rate, so `pass` is null (NOT MEASURED) rather than
+  // a green tick earned by a missing field. This is the guard that stops the
+  // split from manufacturing a 0% hallucination rate on the pre-S91 archive.
+  const measured = stats.unclassified_rate === 0;
+  const wrongConfident: TargetEval = {
+    metric: 'wrong_confident_rate',
+    scope,
+    value: stats.wrong_confident_rate,
+    threshold: WRONG_CONFIDENT_TARGET,
+    pass: measured ? stats.wrong_confident_rate < WRONG_CONFIDENT_TARGET : null,
+  };
+  if (!measured) {
+    wrongConfident.note = `NOT MEASURED: ${pct(stats.unclassified_rate)} of records carry no contradiction verdict`;
+  }
   return [
     {
       metric: 'abstention_rate',
@@ -146,7 +217,14 @@ function targetEvals(scope: string, stats: CellStats): TargetEval[] {
       threshold: WRONG_TARGET,
       pass: stats.wrong_rate < WRONG_TARGET,
     },
+    wrongConfident,
   ];
+}
+
+/** Percent for the not-measured note. Rendering lives in render-markdown; this
+ *  is the one place metrics.ts needs a human-readable number. */
+function pct(v: number): string {
+  return `${(v * 100).toFixed(1)}%`;
 }
 
 /** Build the full scorecard report from classified, abstention-resolved records. */
@@ -206,6 +284,7 @@ export function computeReport(records: NormalizedRecord[], opts: ComputeReportOp
     generated_at: new Date().toISOString(),
     classifier_hash: opts.classifierHash,
     correct_threshold: opts.correctThreshold,
+    confident_threshold: CONFIDENT_THRESHOLD,
     total_records: records.length,
     benches,
     per_bench: perBench,

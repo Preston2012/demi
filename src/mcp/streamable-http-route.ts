@@ -1,7 +1,7 @@
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { CoreDispatch } from '../core/dispatch.js';
-import { createMcpServer } from './adapter.js';
+import { createMcpServer, mcpCredentialFor } from './adapter.js';
 import { createLogger } from '../config.js';
 
 const log = createLogger('mcp-http');
@@ -24,7 +24,11 @@ export function registerStreamableHttpRoute(app: FastifyInstance, dispatch: Core
 
     raw.on('close', () => transport.close());
 
-    const server = createMcpServer(dispatch, req.principal?.userId ?? 'system');
+    // B5: the credential the onRequest hook resolved decides which tools this
+    // caller may use. A request that resolved no principal carries none into
+    // the bind site, which refuses every tool that requires one, instead of
+    // this route naming the system partition for it.
+    const server = createMcpServer(dispatch, req.principal?.userId ?? '', mcpCredentialFor(req.principal));
 
     try {
       await server.connect(transport);

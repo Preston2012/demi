@@ -1,28 +1,19 @@
 /**
- * STONE: Immutable raw conversation store.
- * Tier 1 of the three-tier architecture (council unanimous, LOCKED).
- *
- * Every conversation message is stored verbatim. Never modified, never deleted.
- * Compiled state (tier 2) is extracted from STONE at write time.
- * On-demand re-extraction (tier 3) goes back to STONE when compiled state
- * can't answer a query.
- *
- * Schema:
- *   conversations: metadata per conversation session
- *   conversation_messages: individual messages, immutable
- *   extraction_log: tracks which messages have been extracted to compiled state
+ * STONE: immutable raw conversation store.
+ * Tier 1 of the three-tier architecture.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger } from '../config.js';
 import type Database from 'better-sqlite3-multiple-ciphers';
 
 const log = createLogger('stone');
 
-// --- Schema ---
-
 export const STONE_MIGRATIONS = `
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY,
+  logical_id TEXT,
+  user_id TEXT,
   source TEXT NOT NULL DEFAULT 'unknown',
   started_at TEXT NOT NULL,
   ended_at TEXT,
@@ -34,6 +25,7 @@ CREATE TABLE IF NOT EXISTS conversations (
 CREATE TABLE IF NOT EXISTS conversation_messages (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL,
+  user_id TEXT,
   role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
   content TEXT NOT NULL,
   sequence_number INTEGER NOT NULL,
@@ -53,6 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_timestamp
 CREATE TABLE IF NOT EXISTS extraction_log (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL,
+  user_id TEXT,
   message_range_start INTEGER NOT NULL,
   message_range_end INTEGER NOT NULL,
   extracted_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -79,9 +72,12 @@ CREATE TRIGGER IF NOT EXISTS stone_fts_insert AFTER INSERT ON conversation_messa
   INSERT INTO stone_messages_fts(rowid, content, conversation_id, role, sequence_number)
   VALUES (new.rowid, new.content, new.conversation_id, new.role, new.sequence_number);
 END;
-`;
 
-// --- Types ---
+CREATE TRIGGER IF NOT EXISTS stone_fts_delete AFTER DELETE ON conversation_messages BEGIN
+  INSERT INTO stone_messages_fts(stone_messages_fts, rowid, content, conversation_id, role, sequence_number)
+  VALUES ('delete', old.rowid, old.content, old.conversation_id, old.role, old.sequence_number);
+END;
+`;
 
 export interface Conversation {
   id: string;
@@ -114,48 +110,132 @@ export interface ExtractionRecord {
   extractionPromptHash?: string;
 }
 
-// --- STONE Store ---
-
 export class StoneStore {
+  private static readonly tenantContext = new AsyncLocalStorage<string>();
   private db: Database.Database;
+
+  static runAsUser<T>(userId: string, fn: () => T): T {
+    return StoneStore.tenantContext.run(userId, fn);
+  }
 
   constructor(db: Database.Database) {
     this.db = db;
     this.db.exec(STONE_MIGRATIONS);
+    this.migrateTenantColumns();
     log.info('STONE store initialized');
   }
 
-  /** Store a new conversation session */
-  createConversation(conv: Conversation): void {
+  private migrateTenantColumns(): void {
+    const ensureColumn = (table: string, column: string, definition: string): void => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+
+    ensureColumn('conversations', 'logical_id', 'TEXT');
+    ensureColumn('conversations', 'user_id', 'TEXT');
+    ensureColumn('conversation_messages', 'user_id', 'TEXT');
+    ensureColumn('extraction_log', 'user_id', 'TEXT');
+
+    this.db.exec(`
+      UPDATE conversations SET logical_id = id WHERE logical_id IS NULL;
+      UPDATE conversations
+         SET user_id = participant_id
+       WHERE user_id IS NULL AND participant_id IS NOT NULL;
+      UPDATE conversation_messages
+         SET user_id = (SELECT c.user_id FROM conversations c WHERE c.id = conversation_messages.conversation_id)
+       WHERE user_id IS NULL;
+      UPDATE extraction_log
+         SET user_id = (SELECT c.user_id FROM conversations c WHERE c.id = extraction_log.conversation_id)
+       WHERE user_id IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_user_logical
+        ON conversations(user_id, logical_id) WHERE user_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_messages_user_conv_seq
+        ON conversation_messages(user_id, conversation_id, sequence_number);
+      CREATE INDEX IF NOT EXISTS idx_extraction_user_conv
+        ON extraction_log(user_id, conversation_id);
+    `);
+  }
+
+  private userId(explicit?: string): string | undefined {
+    return explicit ?? StoneStore.tenantContext.getStore();
+  }
+
+  private physicalConversationId(logicalId: string, userId: string): string {
+    return `tenant:${Buffer.from(userId, 'utf8').toString('base64url')}:${logicalId}`;
+  }
+
+  private resolveConversationId(logicalId: string, explicitUserId?: string): { physicalId: string; userId?: string } {
+    const userId = this.userId(explicitUserId);
+    if (!userId) return { physicalId: logicalId };
+
+    const existing = this.db
+      .prepare(`SELECT id FROM conversations WHERE user_id = ? AND logical_id = ? LIMIT 1`)
+      .get(userId, logicalId) as { id: string } | undefined;
+
+    return {
+      physicalId: existing?.id ?? this.physicalConversationId(logicalId, userId),
+      userId,
+    };
+  }
+
+  private mapConversation(row: Record<string, unknown>): Conversation {
+    return {
+      id: (row.logical_id ?? row.id) as string,
+      source: row.source as string,
+      startedAt: row.started_at as string,
+      endedAt: (row.ended_at as string | null) ?? undefined,
+      participantId: (row.participant_id as string | null) ?? undefined,
+      metadata: row.metadata ? JSON.parse(row.metadata as string) : undefined,
+    };
+  }
+
+  private mapMessage(row: Record<string, unknown>): ConversationMessage {
+    return {
+      id: row.id as string,
+      conversationId: (row.logical_conversation_id ?? row.conversation_id) as string,
+      role: row.role as 'user' | 'assistant' | 'system',
+      content: row.content as string,
+      sequenceNumber: row.sequence_number as number,
+      timestamp: row.timestamp as string,
+      tokenCount: (row.token_count as number | null) ?? undefined,
+      metadata: row.metadata ? JSON.parse(row.metadata as string) : undefined,
+    };
+  }
+
+  createConversation(conv: Conversation, explicitUserId?: string): void {
+    const { physicalId, userId } = this.resolveConversationId(conv.id, explicitUserId);
     this.db
       .prepare(
-        `
-      INSERT INTO conversations (id, source, started_at, ended_at, participant_id, metadata)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `,
+        `INSERT INTO conversations
+           (id, logical_id, user_id, source, started_at, ended_at, participant_id, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
+        physicalId,
         conv.id,
+        userId ?? null,
         conv.source,
         conv.startedAt,
         conv.endedAt || null,
-        conv.participantId || null,
+        conv.participantId || userId || null,
         conv.metadata ? JSON.stringify(conv.metadata) : null,
       );
   }
 
-  /** Append a message to a conversation (immutable) */
-  appendMessage(msg: ConversationMessage): void {
+  appendMessage(msg: ConversationMessage, explicitUserId?: string): void {
+    const { physicalId, userId } = this.resolveConversationId(msg.conversationId, explicitUserId);
     this.db
       .prepare(
-        `
-      INSERT INTO conversation_messages (id, conversation_id, role, content, sequence_number, timestamp, token_count, metadata)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `,
+        `INSERT INTO conversation_messages
+           (id, conversation_id, user_id, role, content, sequence_number, timestamp, token_count, metadata)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         msg.id,
-        msg.conversationId,
+        physicalId,
+        userId ?? null,
         msg.role,
         msg.content,
         msg.sequenceNumber,
@@ -165,66 +245,57 @@ export class StoneStore {
       );
   }
 
-  /** Get all messages in a conversation, ordered by sequence */
-  getMessages(conversationId: string): ConversationMessage[] {
+  getMessages(conversationId: string, explicitUserId?: string): ConversationMessage[] {
+    const { physicalId, userId } = this.resolveConversationId(conversationId, explicitUserId);
     const rows = this.db
       .prepare(
-        `
-      SELECT * FROM conversation_messages
-      WHERE conversation_id = ?
-      ORDER BY sequence_number ASC
-    `,
+        `SELECT cm.*, COALESCE(c.logical_id, c.id) AS logical_conversation_id
+           FROM conversation_messages cm
+           JOIN conversations c ON c.id = cm.conversation_id
+          WHERE cm.conversation_id = ?
+            AND ${userId ? 'cm.user_id = ? AND c.user_id = ?' : 'cm.user_id IS NULL AND c.user_id IS NULL'}
+          ORDER BY cm.sequence_number ASC`,
       )
-      .all(conversationId) as Record<string, unknown>[];
-
-    return rows.map((r) => ({
-      id: r.id as string,
-      conversationId: r.conversation_id as string,
-      role: r.role as 'user' | 'assistant' | 'system',
-      content: r.content as string,
-      sequenceNumber: r.sequence_number as number,
-      timestamp: r.timestamp as string,
-      tokenCount: r.token_count as number | undefined,
-      metadata: r.metadata ? JSON.parse(r.metadata as string) : undefined,
-    }));
+      .all(...(userId ? [physicalId, userId, userId] : [physicalId])) as Record<string, unknown>[];
+    return rows.map((r) => this.mapMessage(r));
   }
 
-  /** Get messages in a range (for on-demand re-extraction) */
-  getMessageRange(conversationId: string, start: number, end: number): ConversationMessage[] {
+  getMessageRange(
+    conversationId: string,
+    start: number,
+    end: number,
+    explicitUserId?: string,
+  ): ConversationMessage[] {
+    const { physicalId, userId } = this.resolveConversationId(conversationId, explicitUserId);
     const rows = this.db
       .prepare(
-        `
-      SELECT * FROM conversation_messages
-      WHERE conversation_id = ? AND sequence_number BETWEEN ? AND ?
-      ORDER BY sequence_number ASC
-    `,
+        `SELECT cm.*, COALESCE(c.logical_id, c.id) AS logical_conversation_id
+           FROM conversation_messages cm
+           JOIN conversations c ON c.id = cm.conversation_id
+          WHERE cm.conversation_id = ?
+            AND cm.sequence_number BETWEEN ? AND ?
+            AND ${userId ? 'cm.user_id = ? AND c.user_id = ?' : 'cm.user_id IS NULL AND c.user_id IS NULL'}
+          ORDER BY cm.sequence_number ASC`,
       )
-      .all(conversationId, start, end) as Record<string, unknown>[];
-
-    return rows.map((r) => ({
-      id: r.id as string,
-      conversationId: r.conversation_id as string,
-      role: r.role as 'user' | 'assistant' | 'system',
-      content: r.content as string,
-      sequenceNumber: r.sequence_number as number,
-      timestamp: r.timestamp as string,
-      tokenCount: r.token_count as number | undefined,
-      metadata: r.metadata ? JSON.parse(r.metadata as string) : undefined,
-    }));
+      .all(...(userId ? [physicalId, start, end, userId, userId] : [physicalId, start, end])) as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapMessage(r));
   }
 
-  /** Record that messages were extracted into compiled state */
-  logExtraction(record: ExtractionRecord): void {
+  logExtraction(record: ExtractionRecord, explicitUserId?: string): void {
+    const { physicalId, userId } = this.resolveConversationId(record.conversationId, explicitUserId);
     this.db
       .prepare(
-        `
-      INSERT INTO extraction_log (id, conversation_id, message_range_start, message_range_end, memory_ids, extraction_model, extraction_prompt_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `,
+        `INSERT INTO extraction_log
+           (id, conversation_id, user_id, message_range_start, message_range_end, memory_ids, extraction_model, extraction_prompt_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
-        record.conversationId,
+        physicalId,
+        userId ?? null,
         record.messageRangeStart,
         record.messageRangeEnd,
         JSON.stringify(record.memoryIds),
@@ -233,80 +304,81 @@ export class StoneStore {
       );
   }
 
-  /** Find messages that haven't been extracted yet */
-  getUnextractedMessages(conversationId: string): ConversationMessage[] {
+  getUnextractedMessages(conversationId: string, explicitUserId?: string): ConversationMessage[] {
+    const { physicalId, userId } = this.resolveConversationId(conversationId, explicitUserId);
     const extracted = this.db
       .prepare(
-        `
-      SELECT MAX(message_range_end) as max_end FROM extraction_log
-      WHERE conversation_id = ?
-    `,
+        `SELECT MAX(message_range_end) AS max_end
+           FROM extraction_log
+          WHERE conversation_id = ?
+            AND ${userId ? 'user_id = ?' : 'user_id IS NULL'}`,
       )
-      .get(conversationId) as { max_end: number | null } | undefined;
-
+      .get(...(userId ? [physicalId, userId] : [physicalId])) as { max_end: number | null } | undefined;
     const startFrom = (extracted?.max_end ?? -1) + 1;
-
-    return this.db
+    const rows = this.db
       .prepare(
-        `
-      SELECT * FROM conversation_messages
-      WHERE conversation_id = ? AND sequence_number >= ?
-      ORDER BY sequence_number ASC
-    `,
+        `SELECT cm.*, COALESCE(c.logical_id, c.id) AS logical_conversation_id
+           FROM conversation_messages cm
+           JOIN conversations c ON c.id = cm.conversation_id
+          WHERE cm.conversation_id = ?
+            AND cm.sequence_number >= ?
+            AND ${userId ? 'cm.user_id = ? AND c.user_id = ?' : 'cm.user_id IS NULL AND c.user_id IS NULL'}
+          ORDER BY cm.sequence_number ASC`,
       )
-      .all(conversationId, startFrom) as ConversationMessage[];
-  }
-
-  /** Get conversation metadata */
-  getConversation(id: string): Conversation | null {
-    const row = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return null;
-    return {
-      id: row.id as string,
-      source: row.source as string,
-      startedAt: row.started_at as string,
-      endedAt: row.ended_at as string | undefined,
-      participantId: row.participant_id as string | undefined,
-      metadata: row.metadata ? JSON.parse(row.metadata as string) : undefined,
-    };
-  }
-
-  /** List all conversations */
-  listConversations(limit = 50): Conversation[] {
-    const rows = this.db.prepare('SELECT * FROM conversations ORDER BY started_at DESC LIMIT ?').all(limit) as Record<
+      .all(...(userId ? [physicalId, startFrom, userId, userId] : [physicalId, startFrom])) as Record<
       string,
       unknown
     >[];
-    return rows.map((r) => ({
-      id: r.id as string,
-      source: r.source as string,
-      startedAt: r.started_at as string,
-      endedAt: r.ended_at as string | undefined,
-      participantId: r.participant_id as string | undefined,
-      metadata: r.metadata ? JSON.parse(r.metadata as string) : undefined,
-    }));
+    return rows.map((r) => this.mapMessage(r));
   }
 
-  /** Get message count for a conversation */
-  getMessageCount(conversationId: string): number {
+  getConversation(id: string, explicitUserId?: string): Conversation | null {
+    const { physicalId, userId } = this.resolveConversationId(id, explicitUserId);
     const row = this.db
-      .prepare('SELECT COUNT(*) as count FROM conversation_messages WHERE conversation_id = ?')
-      .get(conversationId) as { count: number };
+      .prepare(`SELECT * FROM conversations WHERE id = ? AND ${userId ? 'user_id = ?' : 'user_id IS NULL'}`)
+      .get(...(userId ? [physicalId, userId] : [physicalId])) as Record<string, unknown> | undefined;
+    return row ? this.mapConversation(row) : null;
+  }
+
+  listConversations(limit = 50, explicitUserId?: string): Conversation[] {
+    const userId = this.userId(explicitUserId);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM conversations
+          WHERE ${userId ? 'user_id = ?' : 'user_id IS NULL'}
+          ORDER BY started_at DESC LIMIT ?`,
+      )
+      .all(...(userId ? [userId, limit] : [limit])) as Record<string, unknown>[];
+    return rows.map((r) => this.mapConversation(r));
+  }
+
+  getMessageCount(conversationId: string, explicitUserId?: string): number {
+    const { physicalId, userId } = this.resolveConversationId(conversationId, explicitUserId);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM conversation_messages
+          WHERE conversation_id = ? AND ${userId ? 'user_id = ?' : 'user_id IS NULL'}`,
+      )
+      .get(...(userId ? [physicalId, userId] : [physicalId])) as { count: number };
     return row.count;
   }
 
-  /** Get total token count for a conversation */
-  getTotalTokens(conversationId: string): number {
+  getTotalTokens(conversationId: string, explicitUserId?: string): number {
+    const { physicalId, userId } = this.resolveConversationId(conversationId, explicitUserId);
     const row = this.db
-      .prepare('SELECT COALESCE(SUM(token_count), 0) as total FROM conversation_messages WHERE conversation_id = ?')
-      .get(conversationId) as { total: number };
+      .prepare(
+        `SELECT COALESCE(SUM(token_count), 0) AS total FROM conversation_messages
+          WHERE conversation_id = ? AND ${userId ? 'user_id = ?' : 'user_id IS NULL'}`,
+      )
+      .get(...(userId ? [physicalId, userId] : [physicalId])) as { total: number };
     return row.total;
   }
-  /** Full-text search across all STONE messages */
-  searchMessages(query: string, limit = 20): Array<ConversationMessage & { rank: number }> {
-    // Sanitize: strip possessives, convert spaces to OR for natural language
+
+  searchMessages(
+    query: string,
+    limit = 20,
+    explicitUserId?: string,
+  ): Array<ConversationMessage & { rank: number }> {
     const sanitized = query
       .replace(/['\u2019]s\b/g, '')
       .replace(/[^a-zA-Z0-9\s]/g, '')
@@ -314,55 +386,49 @@ export class StoneStore {
       .split(/\s+/)
       .filter((w) => w.length > 2)
       .join(' OR ');
-
     if (!sanitized) return [];
 
+    const userId = this.userId(explicitUserId);
     const rows = this.db
       .prepare(
-        `
-      SELECT cm.*, fts.rank
-      FROM stone_messages_fts fts
-      JOIN conversation_messages cm ON cm.rowid = fts.rowid
-      WHERE stone_messages_fts MATCH ?
-      ORDER BY fts.rank
-      LIMIT ?
-    `,
+        `SELECT cm.*, COALESCE(c.logical_id, c.id) AS logical_conversation_id, fts.rank
+           FROM stone_messages_fts fts
+           JOIN conversation_messages cm ON cm.rowid = fts.rowid
+           JOIN conversations c ON c.id = cm.conversation_id
+          WHERE stone_messages_fts MATCH ?
+            AND ${userId ? 'cm.user_id = ? AND c.user_id = ?' : 'cm.user_id IS NULL AND c.user_id IS NULL'}
+          ORDER BY fts.rank
+          LIMIT ?`,
       )
-      .all(sanitized, limit) as Array<Record<string, unknown> & { rank: number }>;
+      .all(...(userId ? [sanitized, userId, userId, limit] : [sanitized, limit])) as Array<
+      Record<string, unknown> & { rank: number }
+    >;
 
-    return rows.map((r) => ({
-      id: r.id as string,
-      conversationId: r.conversation_id as string,
-      role: r.role as 'user' | 'assistant' | 'system',
-      content: r.content as string,
-      sequenceNumber: r.sequence_number as number,
-      timestamp: r.timestamp as string,
-      tokenCount: r.token_count as number | undefined,
-      metadata: r.metadata ? JSON.parse(r.metadata as string) : undefined,
-      rank: r.rank,
-    }));
+    return rows.map((r) => ({ ...this.mapMessage(r), rank: r.rank }));
   }
 
-  /** Get neighboring messages around a specific turn (episode context) */
   getNeighborMessages(
     conversationId: string,
     sequenceNumber: number,
     windowBefore = 2,
     windowAfter = 2,
+    explicitUserId?: string,
   ): ConversationMessage[] {
     const start = Math.max(0, sequenceNumber - windowBefore);
     const end = sequenceNumber + windowAfter;
-    return this.getMessageRange(conversationId, start, end);
+    return this.getMessageRange(conversationId, start, end, explicitUserId);
   }
 
-  /** Get conversation with message count summary */
-  getConversationSummary(id: string): (Conversation & { messageCount: number; totalTokens: number }) | null {
-    const conv = this.getConversation(id);
+  getConversationSummary(
+    id: string,
+    explicitUserId?: string,
+  ): (Conversation & { messageCount: number; totalTokens: number }) | null {
+    const conv = this.getConversation(id, explicitUserId);
     if (!conv) return null;
     return {
       ...conv,
-      messageCount: this.getMessageCount(id),
-      totalTokens: this.getTotalTokens(id),
+      messageCount: this.getMessageCount(id, explicitUserId),
+      totalTokens: this.getTotalTokens(id, explicitUserId),
     };
   }
 }

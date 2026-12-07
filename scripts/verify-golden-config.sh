@@ -99,11 +99,12 @@ fi
 if [ ! -f src/write/dedup.ts ]; then
   warn 'dedup.ts missing'
 else
+  # S92: moved 0.95 -> 0.97 on a measurement over the real store, not a guess.
   THRESH=$(grep 'DEFAULT_SIMILARITY_THRESHOLD' src/write/dedup.ts | grep -oP '[0-9]+\.[0-9]+')
-  if [ "$THRESH" != "0.95" ]; then
-    warn "Write dedup threshold $THRESH (expected 0.95)"
+  if [ "$THRESH" != "0.97" ]; then
+    warn "Write dedup threshold $THRESH (expected 0.97)"
   else
-    ok 'Write dedup threshold 0.95'
+    ok 'Write dedup threshold 0.97'
   fi
 fi
 

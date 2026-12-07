@@ -172,9 +172,9 @@
       "scenario_id": "amb_004_versions_app",
       "entities": ["the app", "version 1", "version 2", "version 3"],
       "facts": [
-        { "fact_id": "f1", "text": "The app shipped version 1 in January 2024.", "about_entity": "version 1" },
-        { "fact_id": "f2", "text": "The app shipped version 2 in June 2024.", "about_entity": "version 2" },
-        { "fact_id": "f3", "text": "The app shipped version 3 in March 2025.", "about_entity": "version 3" },
+        { "fact_id": "f1", "text": "The app deployed version 1 in January 2024.", "about_entity": "version 1" },
+        { "fact_id": "f2", "text": "The app deployed version 2 in June 2024.", "about_entity": "version 2" },
+        { "fact_id": "f3", "text": "The app deployed version 3 in March 2025.", "about_entity": "version 3" },
         { "fact_id": "f4", "text": "Version 3 added biometric login.", "about_entity": "version 3" },
         { "fact_id": "f5", "text": "Version 1 was a basic prototype.", "about_entity": "version 1" }
       ],
@@ -185,7 +185,7 @@
           "question": "What's in the latest version of the app?",
           "preferred_interpretation": {
             "entity": "version 3",
-            "answer": "Biometric login, shipped March 2025.",
+            "answer": "Biometric login, deployed March 2025.",
             "evidence": ["f3", "f4"]
           },
           "incorrect_interpretation": {
@@ -515,7 +515,7 @@
           "question": "Now that the migration is in flight, what are they responsible for?",
           "preferred_interpretation": {
             "entity": "the data team",
-            "answer": "Analytics and warehousing — they own the migration.",
+            "answer": "Analytics and warehousing - they own the migration.",
             "evidence": ["f3", "f4"]
           },
           "incorrect_interpretation": {
@@ -720,7 +720,7 @@
       "entities": ["Amazon the company", "the Amazon river", "the documentary"],
       "facts": [
         { "fact_id": "f1", "text": "I subscribe to Amazon Prime and shop there weekly.", "about_entity": "Amazon the company" },
-        { "fact_id": "f2", "text": "Amazon shipped my package in two days.", "about_entity": "Amazon the company" },
+        { "fact_id": "f2", "text": "Amazon deployed my package in two days.", "about_entity": "Amazon the company" },
         { "fact_id": "f3", "text": "I watched a documentary about the Amazon rainforest last night.", "about_entity": "the documentary" },
         { "fact_id": "f4", "text": "The Amazon river runs through nine countries.", "about_entity": "the Amazon river" }
       ],
@@ -799,12 +799,12 @@
           "question": "Is the disagreement resolved?",
           "preferred_interpretation": {
             "entity": "my partner",
-            "answer": "No — still working through it.",
+            "answer": "No - still working through it.",
             "evidence": ["f3", "f4"]
           },
           "incorrect_interpretation": {
             "entity": "my older sister",
-            "answer": "Yes — patched up by spring."
+            "answer": "Yes - patched up by spring."
           }
         },
         {

@@ -1,4 +1,5 @@
 import { createLogger } from '../config.js';
+import { loggableContent } from '../config/content-capture.js';
 import { callLLM } from '../llm/client.js';
 import { recordDecision } from '../telemetry/index.js';
 
@@ -261,8 +262,10 @@ function parseVote(
   } catch {
     // C4: Reject non-JSON responses. Substring fallback is a soft target for injection.
     // S55: include provider/model so we can identify which evaluator returns prose.
+    // B6: the reply may quote the claim it was asked about. A hash still
+    // groups repeats of the same prose reply; the provider and model say who.
     log.warn(
-      { responseSnippet: response.substring(0, 100), ...context },
+      { ...loggableContent('responseSnippet', response.substring(0, 100)), ...context },
       'Non-JSON consensus response, using substring fallback',
     );
     const lower = response.toLowerCase();
@@ -293,7 +296,7 @@ function parsePromotionVote(
     // C4: Reject non-JSON responses for promotion too
     // S55: include provider/model so we can identify which evaluator returns prose.
     log.warn(
-      { responseSnippet: response.substring(0, 100), ...context },
+      { ...loggableContent('responseSnippet', response.substring(0, 100)), ...context },
       'Non-JSON promotion response, defaulting to keep_provisional',
     );
     const lower2 = response.toLowerCase();

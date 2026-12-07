@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verification battery for "LIKELY SHIPPED. Verify." items in STATE.md.
+# Verification battery for "LIKELY DEPLOYED. Verify." items in STATE.md.
 #
 # D2: Decommission TEMPORAL_NORMALIZE -> grep src/ for any LIVE reference
 #     (excludes verifier script self-references).
@@ -55,7 +55,7 @@ fi
 
 echo ""
 echo "================================================================"
-echo "If both PASS, mark D2 + A5 as SHIPPED-VERIFIED in STATE.md and"
+echo "If both PASS, mark D2 + A5 as DEPLOYED-VERIFIED in STATE.md and"
 echo "brain-write the verification (e.g. 'D2 TEMPORAL_NORMALIZE confirmed"
 echo "decommissioned at ad30d77' and 'A5 LME date-anchoring confirmed"
 echo "in-band per-session at ad30d77')."

@@ -57,6 +57,12 @@ interface BenchEnvDefaults {
    *  bug. Currently safe ON for current-state queries; LOCOMO mostly affected
    *  via temporal-multi-hop. Keep ON for consistency with May 6 baseline. */
   BI_TEMPORAL_ENABLED: 'true' | 'false';
+  /** S236: absent from every profile until now, so it fell through to host
+   *  .env and read through onByDefault, where absent means ON. That is the
+   *  S102 shape in a new flag: a bench measured whichever value the host
+   *  happened to carry. Preston ruled episodes ON, so every profile pins it
+   *  true and a run states the value it measured. */
+  EPISODES_ENABLED: 'true' | 'false';
   // S75 (brain #2594): BENCH_SKIP_DEDUP REMOVED. Dedup is unconditional on
   // every bench. Synthetic-collision fixtures must be rebuilt with rejection
   // sampling. See src/benchmark/cross-session-temporal/bake.ts for the pattern.
@@ -70,8 +76,8 @@ interface BenchEnvDefaults {
   /** Telemetry: ALWAYS ON in S75+. Wedge 4 needs labeled run data
    *  (per-cell decisions, calibration outcomes) and tonight's LME
    *  bisect would have been one telemetry query if we had history.
-   *  Storage growth handled via /opt/demiurge-telemetry-archive
-   *  daily cron: snapshot+scp to Baseline, R2 push, prune live DB
+   *  Storage growth is handled by the operator's daily archive job
+   *  (snapshot, copy off the host, prune the live DB)
    *  rows >7d. Brain #2596 doctrine lock. */
   TELEMETRY_ENABLED: 'true';
   /** Wedge 3 Materializer (S76+). Default OFF on every bench profile so the
@@ -104,16 +110,59 @@ interface BenchEnvDefaults {
   VAULT_INJECTION_DETECTION_ENABLED: 'true' | 'false';
   /** W4.5 key-material source: file (default), env, or kms (stub). */
   VAULT_KEY_SOURCE: 'file' | 'env' | 'kms';
+  /** S102: answer-time abstention. Typed 'false' rather than 'true' | 'false'
+   *  because a bench that arms it is measuring something production is not, and
+   *  the type should say so before a reviewer has to.
+   *
+   *  These were absent from every profile, so they fell through to host .env and
+   *  the bench host set neither, which is why confidenceSource reads `logprobs`
+   *  on 100 percent of every bench row ever recorded while golden-config pinned F-0004
+   *  the gate true and production ran it on. F-0003 then measured the blend as
+   *  WORSE than logprobs alone on every bench and every label cut, and the 0.5
+   *  threshold has never fired because the lowest confidence ever observed is
+   *  0.6000. Arming it is a decision to be made with data, not inherited from
+   *  whatever a box happens to carry. */
+  DEMIURGE_ABSTENTION_GATE: 'false';
+  /** S102: recorded so the profile states the threshold rather than inheriting
+   *  it. Kept at the engine default. It is decorative at this value and
+   *  re-deriving it as a budget percentile is an open decision. */
+  DEMIURGE_ABSTAIN_THRESHOLD: '0.5';
+  /**
+   * S291 / F-007: let the exhaust writers carry the question and the claim.
+   *
+   * 'true' on every bench profile, and that is the whole point of the flag
+   * existing. The abstention gate log writes the question so the scorecard can
+   * join a verdict to the row it belongs to (matchVerdict in `src/benchmark/scorecard/abstention.ts`), and the Stage 2
+   * adjudication corpus is the claim text. A bench is measuring its own
+   * fixtures, so the text is the measurement.
+   *
+   * Production is the other case and gets the default, which is off: there the
+   * same fields are somebody's memories, written to append-only files that no
+   * erasure reaches. Boot refuses to arm this under NODE_ENV=production
+   * (`src/config/content-capture.ts`).
+   */
+  DEMIURGE_BENCH_CONTENT_CAPTURE: 'true';
 }
 
 const PROFILES: Record<BenchName, BenchEnvDefaults> = {
   locomo: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false', // S58 #2015: unrouted is iteration default. Routed delta is -1.4pp
     // (within 5.4% Wilson noise on 296Q) but adds ~16min wall + Grok bill.
     // Override via launcher flag --routed for publish-time runs only.
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -124,13 +173,25 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   beam: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false', // Mini iteration #1559: simple model. Full BEAM 400Q has historically
     // run routed for the published numbers; override via --routed.
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -141,16 +202,28 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   lme: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false', // S59A: routing OFF for iteration mode (consistent with all other
     // benches). Routing earns +12pp on LME (#464: 72% routed vs 54%
     // unrouted), opt back IN with --routed for publish-time runs.
-    // Production (MyKonos) keeps routing ON via runtime config, not
+    // Production (the consumer app) keeps routing ON via runtime config, not
     // bench profile. Bench-env is for iteration only.
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -161,15 +234,27 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   // Default profile for benches without specific tuning. Conservative:
   // routing off (cheaper iteration), TEST_MODE on. Override per-bench
   // when iteration patterns are documented in brain.
   clonemem: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -180,12 +265,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   mab: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -196,12 +293,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   dialsim: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -212,12 +321,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   frame: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -228,12 +349,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   vault: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -244,12 +377,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   product: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -260,6 +405,7 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   // QA-style product benches. Routing-OFF iteration default per S59A.
   // R31 batch ran with --routed but the flag was a no-op for paraphrase
@@ -269,9 +415,20 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
   // iteration; --routed CLI flag opts in for publish-time runs.
   paraphrase: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -282,12 +439,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   ece_brier: {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -298,6 +467,7 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   // ===========================================================================
   // S68 tier-3 customs. Class-2 datasets (pre-shaped facts via direct addMemory
@@ -313,9 +483,20 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
   // ===========================================================================
   'correction-propagation': {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -326,12 +507,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   'cross-session-temporal': {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     // S68 v2 doctrine: dedup ON, matching production. The previous v1
     // generator used 10 themes x 1 sentence template ("I had a meeting with
     // X about Y") with small word pools (10 PEOPLE x 6 TOPICS = 60 unique
@@ -351,12 +544,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   'intent-ambiguity': {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -367,12 +572,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   'multi-hop-chain': {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -383,12 +600,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   'skin-persona': {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -399,12 +628,24 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
   'cold-warm': {
     TEST_MODE: 'true',
+    // S102: pinned rather than inherited. Absent from every profile until
+    // now, so these fell through to host .env and the bench host set neither,
+    // which is why confidenceSource reads `logprobs` on 100 percent of every F-0004
+    // bench row ever recorded (F-0004) while golden pinned the gate true. Benches
+    // measured a configuration production did not run. false per F-0003: the
+    // blend measured worse than logprobs alone on every bench and every label
+    // cut, and at 0.5 the gate never fired because the lowest confidence ever
+    // observed is 0.6000.
+    DEMIURGE_ABSTENTION_GATE: 'false',
+    DEMIURGE_ABSTAIN_THRESHOLD: '0.5',
     STONE_ENABLED: 'false',
     ANSWER_ROUTING: 'false',
     BI_TEMPORAL_ENABLED: 'true',
+    EPISODES_ENABLED: 'true',
     BENCH_SKIP_CIRCUIT_BREAKER: 'true',
     TELEMETRY_ENABLED: 'true',
     MATERIALIZER_ENABLED: 'false',
@@ -415,6 +656,7 @@ const PROFILES: Record<BenchName, BenchEnvDefaults> = {
     VAULT_EXTRACTION_DETECTION_ENABLED: 'false',
     VAULT_INJECTION_DETECTION_ENABLED: 'false',
     VAULT_KEY_SOURCE: 'file',
+    DEMIURGE_BENCH_CONTENT_CAPTURE: 'true',
   },
 };
 
@@ -460,6 +702,13 @@ export function ensureBenchEnv(bench: BenchName): BenchEnvDefaults {
  *
  * Used by tests + pre-bench-gate to audit launcher state.
  */
+/** The keys a profile pins. The gate counts what it examined, and a count
+ *  derived from anything but the profile itself is a different number. */
+export function benchProfileKeys(bench: BenchName): string[] {
+  const profile = PROFILES[bench];
+  return profile ? Object.keys(profile) : [];
+}
+
 export function auditBenchEnv(bench: BenchName): string[] {
   const profile = PROFILES[bench];
   if (!profile) return [`No profile for bench: ${bench}`];

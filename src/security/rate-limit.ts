@@ -5,6 +5,13 @@
  * current single-process deployment. A distributed deployment would need a
  * shared store (Redis/etc).
  *
+ * C10, the consequence that was missing from this note: the buckets are a Map
+ * in ONE process, so the limit is per process and not per deployment. Two
+ * workers behind one address give every caller twice the stated number, and
+ * four give four times. That is a fine choice for a single-process deployment
+ * and it is not a detail a caller can infer, so every decision now carries
+ * scope: 'per-process' and the refusal says it out loud.
+ *
  * Enforcement runs regardless of TELEMETRY_ENABLED. The rate limiter is a
  * security control, not telemetry. It only emits rate_limit_events when
  * telemetry is enabled, but bucket math + allow/deny decisions are always
@@ -66,6 +73,25 @@ export interface RateLimitDecision {
   allowed: boolean;
   remaining: number;
   retry_after_seconds: number;
+  /**
+   * C10: the limit that produced this decision, so a refusal can name it.
+   *
+   * capacity and perMinute were computed here and reported only into
+   * telemetry, which the caller being refused cannot read. A 429 carrying a
+   * retry delay and nothing else does not tell anyone what they exceeded or
+   * what they are allowed.
+   */
+  limit: {
+    action: ActionClass;
+    per_minute: number;
+    burst_capacity: number;
+    /**
+     * C10: buckets live in a Map in this process. Two processes behind one
+     * address give a caller twice this limit, and nothing in the response or
+     * the docs said so. Stated here so the guarantee travels with the number.
+     */
+    scope: 'per-process';
+  };
 }
 
 function emitEvent(
@@ -93,10 +119,14 @@ function emitEvent(
 export function checkRateLimit(
   user_id: string,
   action: ActionClass,
-  opts: { endpoint?: string } = {},
+  opts: { endpoint?: string; telemetry_user_id?: string } = {},
 ): RateLimitDecision {
   const settings = settingsFor(action);
   const key = `${user_id}:${action}`;
+  // The bucket key is a limiter detail (it carries the role prefix and the client:/shared: split). What a telemetry row
+  // names is the real user id, because erasure finds rows by it (Codex, PR 399, head 228e43c). A caller that keys on
+  // something other than the user id says which user it is.
+  const telemetryId = opts.telemetry_user_id ?? user_id;
   const now = Date.now();
   let state = buckets.get(key);
   if (!state) {
@@ -105,17 +135,24 @@ export function checkRateLimit(
   }
   refill(state, settings, now);
 
+  const limit = {
+    action,
+    per_minute: settings.perMinute,
+    burst_capacity: settings.capacity,
+    scope: 'per-process' as const,
+  };
+
   if (state.tokens >= 1) {
     state.tokens -= 1;
     const remaining = Math.floor(state.tokens);
-    emitEvent(user_id, opts.endpoint, 'allowed', remaining, settings.capacity);
-    return { allowed: true, remaining, retry_after_seconds: 0 };
+    emitEvent(telemetryId, opts.endpoint, 'allowed', remaining, settings.capacity);
+    return { allowed: true, remaining, retry_after_seconds: 0, limit };
   }
 
   const needed = 1 - state.tokens;
   const retry_after_seconds = Math.max(1, Math.ceil((needed / settings.perMinute) * 60));
-  emitEvent(user_id, opts.endpoint, 'throttled', 0, settings.capacity);
-  return { allowed: false, remaining: 0, retry_after_seconds };
+  emitEvent(telemetryId, opts.endpoint, 'throttled', 0, settings.capacity);
+  return { allowed: false, remaining: 0, retry_after_seconds, limit };
 }
 
 /** Test-only: clear all buckets. */
@@ -129,6 +166,19 @@ export function resetRateLimits(): void {
 export interface RateLimitPrincipal {
   userId: string;
   viaClientToken: boolean;
+  /** F29: the credential's role. Absent reads as a human-held credential, the key it always had. */
+  role?: string;
+}
+
+/**
+ * F29: one bucket per credential role. An agent token and a reviewer or tenant token can share a userId (the
+ * documented topology), and a bucket keyed on the userId alone let a flooding agent empty the budget the
+ * reviewer's proposal decisions and the owner's deletions draw on. The human-held roles (tenant, operator, or no
+ * role) keep the key they always had; every other role gets its own, on both the REST hook and the MCP dispatch.
+ */
+const SHARED_BUCKET_ROLES: ReadonlySet<string> = new Set(['tenant', 'operator']);
+export function scopeKeyToRole(key: string, role: string | undefined): string {
+  return role === undefined || SHARED_BUCKET_ROLES.has(role) ? key : `${role}|${key}`;
 }
 
 /**
@@ -142,7 +192,8 @@ export interface RateLimitPrincipal {
  */
 export function limiterKeyFor(principal: RateLimitPrincipal | undefined): string {
   if (!principal) return 'anonymous';
-  return principal.viaClientToken ? `client:${principal.userId}` : `shared:${principal.userId}`;
+  const key = principal.viaClientToken ? `client:${principal.userId}` : `shared:${principal.userId}`;
+  return scopeKeyToRole(key, principal.role);
 }
 
 // --- A10: per-IP failed-auth throttle ---

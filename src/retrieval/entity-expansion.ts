@@ -1,3 +1,5 @@
+import { loggableQuery, loggableTerms } from '../config/content-capture.js';
+import { ValidationError } from '../errors.js';
 import type { IMemoryRepository } from '../repository/interface.js';
 import type { ScoredCandidate } from '../schema/memory.js';
 import { searchLexical } from './lexical.js';
@@ -77,24 +79,41 @@ export async function expandEntityQuery(
   query: string,
   initialCandidates: ScoredCandidate[],
   limit: number,
-  nowIso?: string,
+  nowIso: string | undefined,
+  /**
+   * S91 audit 1.3: was absent, so searchLexical below received `undefined` and
+   * fell through to the 'system' default. Same defect as entity-split: a
+   * cross-tenant read for any non-system caller, and a channel that never
+   * searched the caller's own data on any bench.
+   *
+   * AF-C09b, S323: adding the parameter kept the default, so omitting it still
+   * meant the system partition. It is required now, and nowIso ahead of it is
+   * `string | undefined` so the slot is passed rather than skipped.
+   */
+  userId: string,
 ): Promise<ScoredCandidate[]> {
+  // Refused on entry, before the no-entity return below, so a caller that names
+  // no tenant is refused whether or not there is anything to search for (Codex
+  // P2 on #353). searchLexical refuses too, but only when a name is found.
+  if (!userId) throw new ValidationError('entity expansion tenant principal required', 'userId');
+
   const entityNames = extractEntityNames(query, initialCandidates);
 
   if (entityNames.length === 0) return [];
 
-  log.debug({ query, entityNames }, 'Entity expansion triggered');
+  log.debug({ ...loggableQuery(query), ...loggableTerms(entityNames) }, 'Entity expansion triggered');
 
   const expansionResults: ScoredCandidate[] = [];
 
   for (const name of entityNames) {
     // Search for memories mentioning this entity name
-    const lexResults = await searchLexical(repo, name, limit, undefined, nowIso);
+    const lexResults = await searchLexical(repo, name, limit, userId, nowIso);
     expansionResults.push(...lexResults);
   }
 
   if (expansionResults.length > 0) {
-    log.info({ entityNames, expanded: expansionResults.length }, 'Entity expansion added candidates');
+    // B6: the names are pulled from stored claim text, so a count and nothing else.
+    log.info({ ...loggableTerms(entityNames), expanded: expansionResults.length }, 'Entity expansion added candidates');
   }
 
   return expansionResults;

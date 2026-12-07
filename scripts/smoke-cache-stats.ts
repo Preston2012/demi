@@ -31,9 +31,12 @@ async function main(): Promise<void> {
     }
     try {
       const t0 = Date.now();
-      const r1 = await callLLM(model, system, user, 5, 0, false, { cacheKey: 'demiurge:smoke:v1' });
+      // S95: six arguments, opts last. These two passed SEVEN, so `false` sat in
+      // the opts slot and the options object fell off the end, which meant the
+      // cache smoke test ran without the cacheKey it exists to exercise.
+      const r1 = await callLLM(model, system, user, 5, 0, { cacheKey: 'demiurge:smoke:v1' });
       const t1 = Date.now();
-      const r2 = await callLLM(model, system, user, 5, 0, false, { cacheKey: 'demiurge:smoke:v1' });
+      const r2 = await callLLM(model, system, user, 5, 0, { cacheKey: 'demiurge:smoke:v1' });
       const t2 = Date.now();
       console.log(
         `OK   ${model.padEnd(24)} call1=${t1 - t0}ms call2=${t2 - t1}ms reply1='${r1.trim().slice(0, 10)}' reply2='${r2.trim().slice(0, 10)}'`,

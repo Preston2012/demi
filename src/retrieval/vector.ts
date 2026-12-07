@@ -40,6 +40,7 @@ export async function searchVector(
   limit: number,
   userId: string = 'system',
   nowIso?: string,
+  includeInvalidated = false,
 ): Promise<ScoredCandidate[]> {
   if (!isInitialized()) {
     return []; // Degrade gracefully. Lexical search still works.
@@ -65,8 +66,8 @@ export async function searchVector(
   // before invoking, implementations without binary support fall back to
   // the float path automatically.
   if (binaryRecallEnabled() && typeof repo.searchVectorBinary === 'function') {
-    return repo.searchVectorBinary(embedding, limit, userId, nowIso);
+    return repo.searchVectorBinary(embedding, limit, userId, nowIso, includeInvalidated);
   }
 
-  return repo.searchVector(embedding, limit, userId, nowIso);
+  return repo.searchVector(embedding, limit, userId, nowIso, includeInvalidated);
 }
