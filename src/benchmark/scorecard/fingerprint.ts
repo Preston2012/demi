@@ -62,6 +62,49 @@ function isGolden(file: BenchFile): boolean {
   const reranker = String(inp.RERANKER_ENABLED ?? cfg.RERANKER_ENABLED ?? 'false');
   if (routing === 'true') return false;
   if (reranker === 'true') return false;
+
+  // S102: the retrieval weights. Until now this function checked four things
+  // and none of them was a retrieval weight, so a run at ANY weights counted as
+  // the production number. The comment above says an experiment can never
+  // become the product number; that held for model and routing experiments and
+  // failed completely for retrieval experiments. The 2026-08-21 LOCOMO run at
+  // lexical 0 / vector 1 / freshness 14 / overfetch 5 was marked golden and was
+  // eligible to feed the product scorecard.
+  //
+  // The values are the engine's own zod defaults, which prod and dogfood both
+  // resolve to. They are stated here rather than imported because this module
+  // reads ARCHIVED files, including ones written before a default ever changed,
+  // and it must judge each file against the golden of record rather than
+  // against whatever today's binary happens to default to. If golden moves, a
+  // reader wants old runs re-labelled deliberately, not silently.
+  const GOLDEN_WEIGHTS: Record<string, string> = {
+    LEXICAL_WEIGHT: '0.3',
+    VECTOR_WEIGHT: '0.4',
+    FRESHNESS_HALF_LIFE_DAYS: '180',
+    CANDIDATE_OVERFETCH_MULTIPLIER: '3',
+    HYBRID_FUSION_MODE: 'additive',
+  };
+  const CONFIG_ALIASES: Record<string, string> = {
+    LEXICAL_WEIGHT: 'lexicalWeight',
+    VECTOR_WEIGHT: 'vectorWeight',
+    FRESHNESS_HALF_LIFE_DAYS: 'freshnessHalfLifeDays',
+    CANDIDATE_OVERFETCH_MULTIPLIER: 'candidateOverfetchMultiplier',
+    HYBRID_FUSION_MODE: 'hybridFusionMode',
+  };
+  for (const [envKey, want] of Object.entries(GOLDEN_WEIGHTS)) {
+    // Prefer the manifest, which records the EFFECTIVE value. Fall back to the
+    // config block for files written before the weights were tracked. A file
+    // that states neither is UNKNOWN, and unknown is not golden: a run whose
+    // retrieval configuration cannot be established must not be allowed to
+    // become the product number just because nobody wrote it down.
+    const raw = inp[envKey] ?? cfg[CONFIG_ALIASES[envKey] as string];
+    if (raw === undefined || raw === null || raw === '') return false;
+    if (Number.isFinite(Number(want)) && Number.isFinite(Number(raw))) {
+      if (Number(raw) !== Number(want)) return false;
+    } else if (String(raw) !== want) {
+      return false;
+    }
+  }
   return true;
 }
 

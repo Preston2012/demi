@@ -18,9 +18,29 @@ function lower(s: string): string {
   return s.toLowerCase();
 }
 
+/**
+ * The status pool carries its own preposition: `in production`, `on track`. A
+ * correct answer that writes "moved into production" scored wrong on a pure
+ * substring match, because "in production" is not a substring of "into
+ * production". That marked a right answer wrong and held Bench 1 list at 87.5
+ * on both arms, with the flag on and off, which is how it was visible as a
+ * scorer artefact rather than an engine result.
+ *
+ * The only variant accepted is `in X` also matching `into X`. It is the one
+ * rewrite that leaves the claim identical in this construction, and it is
+ * deliberately narrow: no stemming, no stopword stripping, no dropping the
+ * preposition. Dropping it would let "out of production" satisfy "in
+ * production", which is a wrong answer scoring right, and that is the direction
+ * this file must never move.
+ */
+function phraseVariants(needle: string): string[] {
+  const n = lower(needle);
+  return n.startsWith('in ') ? [n, `into ${n.slice(3)}`] : [n];
+}
+
 function containsAll(haystack: string, needles: string[]): boolean {
   const h = lower(haystack);
-  return needles.every((n) => h.includes(lower(n)));
+  return needles.every((n) => phraseVariants(n).some((v) => h.includes(v)));
 }
 
 function containsAny(haystack: string, needles: string[]): boolean {

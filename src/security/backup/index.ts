@@ -36,7 +36,7 @@ export function isBackupBound(): boolean {
   return _provider !== null;
 }
 
-export { LocalBackupProvider, BackupRestoreError, BACKUP_MAGIC } from './local-backup.js';
+export { LocalBackupProvider, BackupRestoreError, SaltlessRestoreError, BACKUP_MAGIC } from './local-backup.js';
 export type {
   BackupProvider,
   BackupDestination,

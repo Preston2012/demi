@@ -23,6 +23,7 @@ import { execSync } from 'node:child_process';
 
 import { aupr, precisionRecallAtK, type RankedItem } from '../scorer.js';
 import type { RecallClusterResult, RecallFixture, RecallReport } from '../types.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -108,7 +109,6 @@ async function runRecall(): Promise<RecallReport> {
     const cluster = fixture.clusters[i]!;
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
     // Seed every memory and map its addMemory-returned id back to the
@@ -135,7 +135,7 @@ async function runRecall(): Promise<RecallReport> {
     for (const [id, rel] of memoryIdToRelevant.entries()) if (rel) relevantIds.add(id);
 
     const tStart = performance.now();
-    const search = await dispatch.search(cluster.question, cli.maxRules);
+    const search = await dispatch.search(cluster.question, cli.maxRules, undefined, BENCH_PRINCIPAL);
     const retrievalMs = performance.now() - tStart;
 
     const ranked: RankedItem[] = search.rankedCandidates.map((c) => ({ id: c.id, rankedScore: c.score }));

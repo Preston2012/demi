@@ -1,3 +1,4 @@
+import { SCRIPT_PRINCIPAL } from './principal.js';
 /**
  * S49 retrieval comparison: query "What allergies does the user have" before vs after.
  * Shows what the bi-temporal filter and current-state classification do
@@ -48,7 +49,7 @@ async function main() {
   }
 
   console.log('\n--- Query: "What allergies does the user have?" ---');
-  const r1 = await dispatch.search('What allergies does the user have?', 10);
+  const r1 = await dispatch.search('What allergies does the user have?', 10, undefined, SCRIPT_PRINCIPAL);
   const cands = (r1 as any).raw?.candidates ?? [];
   console.log(`  candidates: ${cands.length}`);
   for (const c of cands) {

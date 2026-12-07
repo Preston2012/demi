@@ -22,7 +22,7 @@
 #   publish            , uniform engine config matching production, --routed
 #
 # Sizes:
-#   --smoke = 10Q sanity. Catches broken pipelines. Don't quote scores from smokes.
+#   --smoke = 10Q sanity, refused (S310) for any runner that does not read --max-questions.
 #   --mini  = bench-defined minimum set. Iteration default.
 #   --full  = bench's largest tier. Publish-time only.
 #
@@ -146,7 +146,23 @@ export AUTH_TOKEN=benchmark-beam-demiurge-ab-tests-2026
 [ "$COLD_OK" = "1" ] && export BENCH_COLD_OK=1
 
 # --- Build command ---
-CMD="node_modules/.bin/tsx $SCRIPT $SIZE_FLAG --judge-model $JUDGE_MODEL --max-rules $MAX_RULES $ROUTED_FLAG"
+# S310: A FLAG THE RUNNER NEVER READS IS A LIE THE LAUNCHER TELLS. Measured on
+# e84b54e: --answer-model was parsed and printed in the summary below and never
+# put on the command, so every model comparison launched here scored
+# gpt-4.1-mini under the printed name; and --smoke passed --max-questions to
+# runners that do not read it, so a "10 question smoke" ran the full set. Each
+# flag is now checked against the runner it is handed to, so the day a runner
+# learns a flag the launcher starts using it, and not a day before.
+runner_reads() { grep -q -- "$1" "$SCRIPT"; }
+if [ "$SIZE" = "smoke" ] && ! runner_reads '--max-questions'; then
+  echo "REFUSED: --smoke passes --max-questions, and $SCRIPT does not read it, so a smoke would run the full set."
+  exit 2
+fi
+if ! runner_reads '--answer-model'; then
+  echo "REFUSED: $SCRIPT does not read --answer-model, so the answer model printed below would not be the one that runs."
+  exit 2
+fi
+CMD="node_modules/.bin/tsx $SCRIPT $SIZE_FLAG --judge-model $JUDGE_MODEL --answer-model $ANSWER_MODEL --max-rules $MAX_RULES $ROUTED_FLAG"
 [ -n "$RESUME" ] && CMD="$CMD --resume $RESUME"
 
 # --- Output paths ---

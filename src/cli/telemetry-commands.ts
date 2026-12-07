@@ -17,6 +17,8 @@ import {
   type TimeWindow,
 } from '../telemetry/query.js';
 import { loadConfig } from '../config.js';
+import { exportTelemetryStore, TelemetryExportRefused } from '../telemetry/export.js';
+import { SYSTEM_SCOPE } from '../repository/interface.js';
 
 export interface CliFlags {
   [key: string]: string | boolean | undefined;
@@ -68,6 +70,39 @@ function output(data: unknown, format: string): void {
     printTable(data);
   } else {
     printJson(data);
+  }
+}
+
+/**
+ * S324: `demiurge telemetry export --out PATH`. Prints the export's report as
+ * JSON (source, out, rows per table, total) and exits 0, or prints the
+ * refusal and exits 1. The archive job reads the report.
+ */
+export function runTelemetryExport(
+  flags: CliFlags,
+  config: { telemetryDbPath: string; telemetryEnabled: boolean; dbEncryptionKey?: string | undefined },
+): number {
+  const out = flags.out;
+  if (typeof out !== 'string' || out === '') {
+    // eslint-disable-next-line no-console
+    console.error('REFUSED: --out PATH is required. There is no default.');
+    return 1;
+  }
+  try {
+    printJson(
+      exportTelemetryStore({
+        storePath: config.telemetryDbPath,
+        storeKey: config.dbEncryptionKey,
+        outPath: out,
+        telemetryEnabled: config.telemetryEnabled,
+      }),
+    );
+    return 0;
+  } catch (err) {
+    if (!(err instanceof TelemetryExportRefused)) throw err;
+    // eslint-disable-next-line no-console
+    console.error(`REFUSED: ${err.message}`);
+    return 1;
   }
 }
 
@@ -166,7 +201,10 @@ export async function runTelemetryCommand(sub: string | undefined, flags: CliFla
         const { SqliteMemoryRepository } = await import('../repository/sqlite/index.js');
         const repo = new SqliteMemoryRepository(config);
         await repo.initialize();
-        const count = await repo.countAll();
+        // An operator health probe: can this process open the DB with the key
+        // it has. The count is a liveness signal, not a tenant's total, and the
+        // system partition is the one the engine's own rows live on.
+        const count = await repo.countAll(SYSTEM_SCOPE);
         await repo.close();
         result.db_readable_with_key = true;
         result.detail = `OK: ${count} memories readable`;

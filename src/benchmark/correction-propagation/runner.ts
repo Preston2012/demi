@@ -16,7 +16,7 @@
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileSync, mkdirSync } from 'node:fs';
-import { v4 as uuid } from 'uuid';
+import { randomUUID as uuid } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -35,6 +35,7 @@ import {
   StorageTier,
   InterferenceStatus,
 } from '../../schema/memory.js';
+import { BENCH_PRINCIPAL } from '../principal.js';
 
 const ANSWER_MODEL = 'gpt-4.1-mini';
 const ANSWER_PROMPT =
@@ -216,7 +217,6 @@ async function runOneTrace(
   const cfg = { ...configBase, dbPath: ':memory:', biTemporalEnabled } as any;
   const repo = new SqliteMemoryRepository(cfg);
   await repo.initialize();
-  await repo.setMetadata('last_activity', new Date().toISOString());
 
   const dispatch = createCoreDispatch(repo, cfg);
 
@@ -238,7 +238,7 @@ async function runOneTrace(
     // When fact 2 supersedes fact 1, mark fact 1 invalid_at = fact 2's valid_from.
     // This mirrors the bi-temporal supersession block in src/write/index.ts:286-302.
     if (supersedesUuid && biTemporalEnabled) {
-      await repo.update(supersedesUuid, { invalidAt: fact.valid_from });
+      await repo.update(supersedesUuid, { invalidAt: fact.valid_from }, BENCH_PRINCIPAL);
     }
   }
 
@@ -246,7 +246,7 @@ async function runOneTrace(
   for (const q of trace.questions) {
     const totalStart = performance.now();
     const retrievalStart = performance.now();
-    const searchResult = await dispatch.search(q.question, 25);
+    const searchResult = await dispatch.search(q.question, 25, undefined, BENCH_PRINCIPAL);
     const retrievalMs = performance.now() - retrievalStart;
 
     const prompt = `${ANSWER_PROMPT}\n\nContext:\n${searchResult.contextText}`;

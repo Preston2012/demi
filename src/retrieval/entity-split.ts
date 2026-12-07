@@ -1,3 +1,4 @@
+import { loggableQuery, loggableTerms } from '../config/content-capture.js';
 import type { IMemoryRepository } from '../repository/interface.js';
 import { searchVector } from './vector.js';
 import { createLogger } from '../config.js';
@@ -104,6 +105,19 @@ export async function entitySplitRetrieval(
   query: string,
   limit: number,
   nowIso?: string,
+  /**
+   * S91 audit 1.3: REQUIRED in practice. This used to be absent, so both
+   * searchVector calls below passed `undefined` and fell through to
+   * searchVector's `userId = 'system'` default. For a non-system caller that is
+   * a cross-tenant read: the system tenant's rows enter another user's
+   * candidate set and can reach their answer. It also meant this channel never
+   * searched the caller's own data, so on every bench (which seeds per-
+   * conversation user ids like `locomo-conv-0`) the entity-split multi-hop
+   * channel contributed nothing to any score that has ever been recorded.
+   * Left optional only so the signature stays back-compatible; callers must
+   * pass it.
+   */
+  userId: string = 'system',
 ): Promise<Awaited<ReturnType<typeof searchVector>>> {
   const entities = extractEntities(query);
 
@@ -111,18 +125,21 @@ export async function entitySplitRetrieval(
     return [];
   }
 
-  log.info({ entities, query }, 'Entity-split: running per-entity searches');
+  // S291: this ran at INFO with the whole query and every extracted entity
+  // name, and info is the default level. Entity names are the user's words
+  // with the sentence taken away.
+  log.info({ ...loggableTerms(entities), ...loggableQuery(query) }, 'Entity-split: running per-entity searches');
 
   const allResults: Awaited<ReturnType<typeof searchVector>> = [];
 
   for (const entity of entities) {
-    const results = await searchVector(repo, entity, limit, undefined, nowIso);
+    const results = await searchVector(repo, entity, limit, userId, nowIso);
     allResults.push(...results);
   }
 
   if (entities.length === 2) {
     const pairQuery = entities[0] + ' ' + entities[1];
-    const pairResults = await searchVector(repo, pairQuery, limit, undefined, nowIso);
+    const pairResults = await searchVector(repo, pairQuery, limit, userId, nowIso);
     allResults.push(...pairResults);
   }
 

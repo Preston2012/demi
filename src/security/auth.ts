@@ -18,6 +18,8 @@
 
 import { timingSafeEqual } from 'node:crypto';
 
+import { isClientTokenRole, type ClientTokenRole, type CredentialRole } from '../core/caller.js';
+
 export type AuthScope = 'api' | 'admin' | 'bench';
 
 export interface AuthConfig {
@@ -27,21 +29,47 @@ export interface AuthConfig {
   benchModeEnabled: boolean;
 }
 
-/** A resolved client token: an opaque token bound to a userId. */
+/**
+ * A resolved client token: an opaque token bound to a userId and, since F29, to
+ * a role (src/core/caller.ts). config.ts requires the role, so a deployment
+ * cannot boot with an unlabelled token. The field is optional in this type
+ * only because code that never went through config (a test, a script) can
+ * still build an entry without one; resolvePrincipal reads that as `agent`,
+ * the least a client token can be, so a missing label never grants.
+ */
 export interface ClientToken {
   token: string;
   userId: string;
+  role?: ClientTokenRole;
+  /** Which holder of the role this is. Written into audit details. */
+  name?: string;
 }
 
 /** Config for principal resolution: the shared key plus the client registry. */
 export interface PrincipalConfig {
   apiKey: string;
   clientTokens?: ClientToken[];
+  /**
+   * S96: the admin token, offered ONLY by callers on an admin path.
+   *
+   * The global onRequest hook accepted the API key and client tokens and
+   * nothing else, while every /admin/* route is guarded by requireAdmin, which
+   * accepts the ADMIN_TOKEN and nothing else. One Authorization header cannot
+   * satisfy both, so the entire admin surface answered 401 before its own guard
+   * ever ran. Setting DEMIURGE_ADMIN_TOKEN on production did not help: it moved
+   * the refusal from 403 wrong_scope to 401 Unauthorized and the surface stayed
+   * unreachable, which is how this was found.
+   *
+   * The field is optional and the call site passes it only for /admin/* paths,
+   * so scope separation is preserved: an admin token still cannot act on
+   * /api/v1/*, and an API key still cannot pass requireAdmin.
+   */
+  adminToken?: string;
 }
 
 /** The identity resolved from a credential. */
 export type Principal =
-  | { ok: true; userId: string; viaClientToken: boolean }
+  | { ok: true; userId: string; viaClientToken: boolean; role: CredentialRole; name?: string }
   | { ok: false; reason: 'missing' | 'invalid' };
 
 /**
@@ -100,10 +128,26 @@ export function resolvePrincipal(header: string | undefined, cfg: PrincipalConfi
   if (header.length === sharedHeader.length) {
     try {
       if (timingSafeEqual(Buffer.from(header), Buffer.from(sharedHeader))) {
-        return { ok: true, userId: 'system', viaClientToken: false };
+        return { ok: true, userId: 'system', viaClientToken: false, role: 'operator' };
       }
     } catch {
       // fall through to client tokens
+    }
+  }
+
+  // S96: only present when the caller is on an admin path. Undefined and empty
+  // are both rejected before any comparison, so an unset ADMIN_TOKEN can never
+  // be satisfied by `Bearer undefined` or by an empty credential.
+  if (cfg.adminToken) {
+    const adminHeader = `Bearer ${cfg.adminToken}`;
+    if (header.length === adminHeader.length) {
+      try {
+        if (timingSafeEqual(Buffer.from(header), Buffer.from(adminHeader))) {
+          return { ok: true, userId: 'system', viaClientToken: false, role: 'operator' };
+        }
+      } catch {
+        // fall through to client tokens
+      }
     }
   }
 
@@ -112,7 +156,13 @@ export function resolvePrincipal(header: string | undefined, cfg: PrincipalConfi
     if (header.length !== expected.length) continue;
     try {
       if (timingSafeEqual(Buffer.from(header), Buffer.from(expected))) {
-        return { ok: true, userId: ct.userId, viaClientToken: true };
+        return {
+          ok: true,
+          userId: ct.userId,
+          viaClientToken: true,
+          role: isClientTokenRole(ct.role) ? ct.role : 'agent',
+          ...(typeof ct.name === 'string' && ct.name.length > 0 ? { name: ct.name } : {}),
+        };
       }
     } catch {
       // try the next token

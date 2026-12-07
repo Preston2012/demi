@@ -34,6 +34,7 @@ import type {
   VarianceReport,
 } from './types.js';
 import { classifierHash } from './taxonomy.js';
+import { judgeRun } from './run-reportability.js';
 
 export const MIN_RUNS_FOR_SIGMA = 3;
 export const MIN_RUNS_FOR_JUDGE_SIGMA = 5;
@@ -160,6 +161,19 @@ export interface ComputeVarianceOptions {
  * Compute the full variance report from classified, abstention-resolved
  * records. Records must already carry their `fingerprint` (set by the pipeline).
  */
+/**
+ * A run dropped from the sigma because it is a harness failure rather than a
+ * result. Reported, never silently omitted: a smaller n with no reason is
+ * indistinguishable from a cell nobody ran.
+ */
+export interface ExcludedRun {
+  file: string;
+  commit: string;
+  timestamp: string;
+  n: number;
+  reason: string;
+}
+
 export function computeVariance(records: NormalizedRecord[], opts: ComputeVarianceOptions = {}): VarianceReport {
   const minRuns = opts.minRunsForSigma ?? MIN_RUNS_FOR_SIGMA;
 
@@ -167,16 +181,70 @@ export function computeVariance(records: NormalizedRecord[], opts: ComputeVarian
   const byFingerprint = groupBy(records, (r) => r.fingerprint);
   const groups: FingerprintVariance[] = [];
   const needsRepeats: NeedsRepeats[] = [];
+  // S103: the report-level copy of every exclusion. The per-group field cannot
+  // carry the all-excluded case, because that path returns before a group is
+  // built, and an exclusion nobody can read is an unexplained smaller n.
+  const reportExcluded: VarianceReport['excluded_runs'] = [];
 
   for (const [fp, recs] of byFingerprint) {
     if (recs.length === 0) continue;
     const first = recs[0]!;
     // A "run" within a fingerprint is one source file.
     const byRun = groupBy(recs, (r) => r.source_file);
-    const runs = [...byRun.values()];
+    const allRuns = [...byRun.entries()];
+
+    // S102: a harness failure is not a data point. Five archived LOCOMO runs
+    // scored exactly 0.000 from a seeder partition mismatch and were averaged
+    // into this very report (F-0005), producing 7.9 percent plus or minus 19.4pp out of
+    // five failures and one success. START_HERE calls this the noise floor and
+    // every regression verdict is measured against it, so a sigma built from
+    // failures makes a real regression in that cell invisible. Promoted rule
+    // A-193, an error is not a wrong answer, applied to a surface it was never
+    // wired into.
+    const excluded: ExcludedRun[] = [];
+    const runs: NormalizedRecord[][] = [];
+    for (const [file, rs] of allRuns) {
+      const verdict = judgeRun(rs);
+      if (verdict.reportable) {
+        runs.push(rs);
+      } else {
+        excluded.push({
+          file,
+          commit: rs[0]!.commit,
+          timestamp: rs[0]!.run_timestamp,
+          n: rs.length,
+          reason: verdict.reason ?? 'not reportable',
+        });
+        reportExcluded.push({
+          bench: first.bench,
+          qtier: first.qtier,
+          fingerprint: fp,
+          file,
+          commit: rs[0]!.commit,
+          timestamp: rs[0]!.run_timestamp,
+          n: rs.length,
+          reason: verdict.reason ?? 'not reportable',
+        });
+      }
+    }
     const nRuns = runs.length;
 
-    const runRefs = [...byRun.entries()]
+    // Every run in the group was a failure. Reporting sigma 0 here would be the
+    // worst available answer: it reads as perfect stability.
+    if (nRuns === 0 && excluded.length > 0) {
+      needsRepeats.push({
+        bench: first.bench,
+        fingerprint: fp,
+        qtier: first.qtier,
+        n_have: 0,
+        n_needed: minRuns,
+        reason: `sigma unknown: all ${excluded.length} run(s) excluded as not reportable (${excluded[0]!.reason})`,
+      });
+      continue;
+    }
+
+    const runRefs = allRuns
+      .filter(([, rs]) => judgeRun(rs).reportable)
       .map(([file, rs]) => ({
         commit: rs[0]!.commit,
         timestamp: rs[0]!.run_timestamp,
@@ -209,6 +277,10 @@ export function computeVariance(records: NormalizedRecord[], opts: ComputeVarian
       questions_per_run: mean(runs.map((run) => run.length)),
       gated_overall: nRuns >= minRuns,
       per_cell: computeCellSigmas(runs),
+      // S102: carried on the group so the renderer can print what was dropped.
+      // An excluded run that leaves no trace is the same shape as the defect
+      // this exclusion exists to fix.
+      excluded_runs: excluded,
       run_refs: runRefs.map(({ commit, timestamp, n, accuracy }) => ({ commit, timestamp, n, accuracy })),
     });
   }
@@ -227,6 +299,7 @@ export function computeVariance(records: NormalizedRecord[], opts: ComputeVarian
     groups,
     needs_repeats: needsRepeats,
     timeseries,
+    excluded_runs: reportExcluded,
   };
 }
 
@@ -246,7 +319,7 @@ function buildTimeseries(records: NormalizedRecord[]): CellTimeseries[] {
     benches.add(r.bench);
     const cells = ['__overall__', ...(r.native_category ? [`cat:${r.native_category}`] : [])];
     for (const cell of cells) {
-      const key = `${r.bench} ${cell}`;
+      const key = `${r.bench}\u0000${cell}`;
       let byFile = series.get(key);
       if (!byFile) {
         byFile = new Map();
@@ -259,7 +332,7 @@ function buildTimeseries(records: NormalizedRecord[]): CellTimeseries[] {
   }
 
   for (const [key, byFile] of series) {
-    const [bench, cell] = key.split(' ') as [BenchId, string];
+    const [bench, cell] = key.split('\u0000') as [BenchId, string];
     const points: TimeseriesPoint[] = [...byFile.values()]
       .map((recs) => ({
         timestamp: recs[0]!.run_timestamp,

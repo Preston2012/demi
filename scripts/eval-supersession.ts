@@ -34,8 +34,13 @@ async function main(): Promise<void> {
   const add = (subject: string, claim: string, validFrom: string) =>
     dispatch.addMemory({ subject, claim, source: 'user', confidence: 0.9, validFrom, user_id: userId });
 
+  // AUDIT read, not a current read. This eval asserts that a superseded row was
+  // DEMOTED, so it has to be able to see a demoted row. getBySubject stopped
+  // returning invalidated rows at B1, which is correct for a current read and
+  // fatal for this assertion: the eval reported a working engine as a regressed
+  // one on 2026-09-12 and refused a paid bench behind it.
   const stateOf = async (subject: string): Promise<Array<{ claim: string; invalidAt: string | null }>> => {
-    const rows: any[] = await repo.getBySubject(subject, 50);
+    const rows: any[] = await repo.getSubjectHistory(subject, 50, userId);
     return rows.map((r) => ({
       claim: String(r.claim),
       invalidAt: (r.invalidAt ?? r.invalid_at ?? null) as string | null,

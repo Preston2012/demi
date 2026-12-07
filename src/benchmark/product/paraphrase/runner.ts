@@ -23,9 +23,16 @@ import { execSync } from 'node:child_process';
 
 import { callLLM } from '../../llm-caller.js';
 import { callJudgeCached } from '../../judge-cache.js';
-import { buildSemanticJudgePrompt, jaccard, parseYesNo } from '../scorer.js';
+import {
+  buildSemanticJudgePrompt,
+  jaccard,
+  parseYesNo,
+  JUDGE_SYSTEM_CANONICAL,
+  JUDGE_CONFIG_VERSION,
+} from '../scorer.js';
 import { generate } from './generator.js';
 import type { ProductQuestionResult, ProductReport } from '../types.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -120,7 +127,6 @@ async function runParaphrase(): Promise<ProductReport> {
     const sc = fixture.scenarios[i]!;
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
     for (const f of sc.facts) {
@@ -142,6 +148,9 @@ async function runParaphrase(): Promise<ProductReport> {
     for (const q of sc.queries) {
       const totalStart = performance.now();
       let predicted = '';
+      // S94: undefined means not measured. Never defaulted, never counted.
+      let confidence: number | undefined;
+      let confidenceSource: string | undefined;
       let retrieved_count = 0;
       let retrieved_ids: string[] = [];
       let retrieved_claims: string[] = [];
@@ -151,7 +160,7 @@ async function runParaphrase(): Promise<ProductReport> {
 
       try {
         const tStart = performance.now();
-        const search = await dispatch.search(q.question, cli.maxRules);
+        const search = await dispatch.search(q.question, cli.maxRules, undefined, BENCH_PRINCIPAL);
         retrieval_ms = performance.now() - tStart;
         retrieved_count = search.raw.candidates.length;
         retrieved_ids = search.raw.candidates.map((c) => c.id);
@@ -159,16 +168,32 @@ async function runParaphrase(): Promise<ProductReport> {
 
         const userPrompt = `Context:\n${search.contextText}\n\nQuestion: ${q.question}`;
         // S65 prompt-audit pass 2: cacheKey added.
-        predicted = await callLLM(cli.answerModel, ANSWER_PROMPT, userPrompt, 200, 0, {
-          cacheKey: 'demiurge:paraphrase:answer:v1',
-        });
+        // S94: capture answer-time confidence without changing the prompt. The
+        // logprob-capable branch sends the identical system prompt; a model
+        // without logprobs would get a self-report instruction appended, so it
+        // keeps the plain call and records nothing, which the scorecard reports
+        // as uncovered rather than the bench inventing a number.
+        const { callLLMWithConfidence, supportsLogprobs } = await import('../../llm-caller.js');
+        if (supportsLogprobs(cli.answerModel)) {
+          const rich = await callLLMWithConfidence(cli.answerModel, ANSWER_PROMPT, userPrompt, 200, 0, {
+            cacheKey: 'demiurge:paraphrase:answer:v1',
+            query: q.question,
+            retrievedFactCount: retrieved_ids.length,
+          });
+          predicted = rich.text;
+          confidence = rich.confidence;
+          confidenceSource = rich.source;
+        } else {
+          predicted = await callLLM(cli.answerModel, ANSWER_PROMPT, userPrompt, 200, 0, {
+            cacheKey: 'demiurge:paraphrase:answer:v1',
+          });
+        }
 
         const judgePrompt = buildSemanticJudgePrompt(q.question, q.expected, predicted);
         // S68: persistent judge cache (M9). cacheTag scopes entries per-bench.
         const judgeRes = await callJudgeCached({
           model: cli.judgeModel,
-          system:
-            'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
+          system: JUDGE_SYSTEM_CANONICAL,
           user: judgePrompt,
           predicted,
           cacheTag: 'paraphrase',
@@ -198,6 +223,8 @@ async function runParaphrase(): Promise<ProductReport> {
         total_ms,
       };
       if (q.category !== undefined) result.category = q.category;
+      if (confidence !== undefined) result.confidence = confidence;
+      if (confidenceSource !== undefined) result.confidenceSource = confidenceSource;
       if (error !== undefined) result.error = error;
       allResults.push(result);
     }
@@ -258,6 +285,7 @@ async function runParaphrase(): Promise<ProductReport> {
       mode: fixture.mode,
       answerModel: cli.answerModel,
       judgeModel: cli.judgeModel,
+      judgeSystem: JUDGE_CONFIG_VERSION,
       maxRules: cli.maxRules,
       seed: cli.seed,
     },

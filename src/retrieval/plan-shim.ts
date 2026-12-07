@@ -26,8 +26,11 @@
  *      still learn from the captured packet.
  */
 
+import { isOwnerArchived, isTrustedMemoryReadEligible } from '../repository/read-eligibility.js';
+import { loggableQuery } from '../config/content-capture.js';
 import type { Config } from '../config.js';
 import { createLogger } from '../config.js';
+import { ValidationError } from '../errors.js';
 import type { IMemoryRepository } from '../repository/interface.js';
 import type { MemoryRecord } from '../schema/memory.js';
 import { executePlan } from '../plan/executor.js';
@@ -45,8 +48,11 @@ const log = createLogger('plan-shim');
 export interface PlanShimDeps {
   stoneStore?: StoneStore;
   callLLM?: (prompt: string) => Promise<string>;
-  userId?: string;
+  /** AF-C09b, S323: required. Both branches below read for this tenant and no other. */
+  userId: string;
   nowIso?: string;
+  /** Packet H T0.7: forwarded to retrieve() so the telemetry row is attributable. */
+  conversationId?: string;
 }
 
 /**
@@ -65,6 +71,11 @@ export async function searchViaPlanOrLegacy(
   limit: number | undefined,
   deps: PlanShimDeps,
 ): Promise<RetrievalResult> {
+  // AF-C09b: refuse before either branch reads. The legacy branch would be
+  // refused inside retrieve(), but the plan executor branch is a second read
+  // path and it used to fill a missing principal with 'system'.
+  if (!deps?.userId) throw new ValidationError('retrieval tenant principal required', 'userId');
+
   // Flag read: raw env per DEMIURGE_STATE locked decision
   // ("Flag pattern !== 'true' (never === 'false'); default OFF unless
   // explicitly === 'true'"). z.coerce.boolean() coerces any non-empty
@@ -78,6 +89,7 @@ export async function searchViaPlanOrLegacy(
       callLLM: deps.callLLM,
       userId: deps.userId,
       nowIso: deps.nowIso,
+      conversationId: deps.conversationId,
     });
   }
 
@@ -86,24 +98,30 @@ export async function searchViaPlanOrLegacy(
 
   // Planner declined: legacy retrieve owns this query (single-hop, open-domain, etc.).
   if (plan === null) {
-    log.debug({ query }, 'planner declined, falling back to legacy retrieve');
+    log.debug(loggableQuery(query), 'planner declined, falling back to legacy retrieve');
     return retrieve(repo, query, config, limit, {
       stoneStore: deps.stoneStore,
       callLLM: deps.callLLM,
       userId: deps.userId,
       nowIso: deps.nowIso,
+      conversationId: deps.conversationId,
     });
   }
 
   // Plan succeeded → execute and adapt.
   log.debug(
-    { query, plan_root: plan.root, query_type: plan.queryType, operator_count: Object.keys(plan.operators).length },
+    {
+      ...loggableQuery(query),
+      plan_root: plan.root,
+      query_type: plan.queryType,
+      operator_count: Object.keys(plan.operators).length,
+    },
     'plan executor running',
   );
   const packet = await executePlan(plan, repo, {
     query,
     nowIso,
-    userId: deps.userId ?? 'system',
+    userId: deps.userId,
   });
 
   // P3 fallback (per PLANNER_RERANKER_FIX_SPEC §1 Option C):
@@ -121,7 +139,7 @@ export async function searchViaPlanOrLegacy(
   // path fired without parsing logs.
   if (packet.facts.length === 0 && packet.refusals.length === 0) {
     log.debug(
-      { query, plan_root: plan.root, plan_type: plan.queryType },
+      { ...loggableQuery(query), plan_root: plan.root, plan_type: plan.queryType },
       'plan empty, falling back to legacy retrieve (P3)',
     );
     const legacy = await retrieve(repo, query, config, limit, {
@@ -129,6 +147,7 @@ export async function searchViaPlanOrLegacy(
       callLLM: deps.callLLM,
       userId: deps.userId,
       nowIso: deps.nowIso,
+      conversationId: deps.conversationId,
     });
     return {
       ...legacy,
@@ -139,7 +158,7 @@ export async function searchViaPlanOrLegacy(
     };
   }
 
-  return adaptPacketToRetrievalResult(packet, query, plan.queryType as QueryType, repo, deps.userId ?? 'system');
+  return adaptPacketToRetrievalResult(packet, query, plan.queryType as QueryType, repo, deps.userId);
 }
 
 /**
@@ -148,7 +167,8 @@ export async function searchViaPlanOrLegacy(
  * `repo.getByIds` so the downstream injection pipeline has full record
  * context (claim text, provenance, validity).
  */
-async function adaptPacketToRetrievalResult(
+// Exported for the test that holds the trust filter below on its own.
+export async function adaptPacketToRetrievalResult(
   packet: MemoryPacket,
   query: string,
   queryType: QueryType,
@@ -156,7 +176,15 @@ async function adaptPacketToRetrievalResult(
   userId: string,
 ): Promise<RetrievalResult> {
   const ids = uniqueSourceIds(packet.facts);
-  const records = ids.length > 0 ? await repo.getByIds(ids, userId) : [];
+  // F29 (M1 of the F28 review): getByIds carries no trust predicate, and a
+  // triple is written for every row, quarantined included. The triple readers
+  // take the predicate now; this is the second lock on the same door, so a
+  // record that reaches the injection pipeline through a plan is approved.
+  // T-909: and not owner-archived. This path never meets filterInjectable, so
+  // the archive check sits here as the second lock beside the triple readers.
+  const records = (ids.length > 0 ? await repo.getByIds(ids, userId) : []).filter(
+    (r) => isTrustedMemoryReadEligible(r) && !isOwnerArchived(r),
+  );
   const byId = new Map(records.map((r) => [r.id, r]));
 
   const candidates: FinalScoredCandidate[] = [];

@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { onByDefault } from '../../config/flag-defaults.js';
+import { ConfigSchema } from '../../config.js';
 
 export enum AdapterMode {
   /** Raw input → DeepSeek extraction → engine write. The "real" production path. */
@@ -102,6 +103,16 @@ const TRACKED_ENV_VARS = [
   'MATERIALIZER_ENABLED',
   'STONE_ENABLED_FOR_MATERIALIZER',
   'CALIBRATED_ADJUDICATOR_ENABLED',
+  // S102: the four retrieval weights. Their absence meant the hash could not
+  // see a retrieval-config change AT ALL. Proven: the 2026-08-21 LOCOMO run at
+  // lexical 0 / vector 1 / freshness 14 / overfetch 5 and the 2026-08-24 run at
+  // 0.3 / 0.4 / 180 / 3 both carried env_config_hash 1bb101b63a70e09d, so the
+  // scorecard would pool two different retrieval configurations as one group,
+  // average them, and record the gap between them as run-to-run sigma.
+  'LEXICAL_WEIGHT',
+  'VECTOR_WEIGHT',
+  'FRESHNESS_HALF_LIFE_DAYS',
+  'CANDIDATE_OVERFETCH_MULTIPLIER',
 ] as const;
 
 const CLASSIFIER_PATH = 'src/retrieval/query-classifier.ts';
@@ -120,12 +131,68 @@ function gitRoot(): string {
 // actually ran, and the manifest is the audit surface that diagnosed the S77
 // 4pp regression (an unset ENTITY_SPLIT_TEMPORAL). These resolvers mirror the
 // engine's own defaulting so recorded config and effective config cannot diverge.
+/**
+ * A tracked variable whose EFFECTIVE value is not just `process.env[k] ?? ''`.
+ *
+ * S102: these used to restate each default as a literal. That is how a third
+ * copy of the hybrid-fusion default came to say 'linear' in the LOCOMO runner
+ * while the engine's zod schema said 'additive', writing a fusion mode into
+ * every artefact that the run never used. A default restated in a second place
+ * is a default that will drift from the first.
+ *
+ * So the resolvers that CAN read the resolved config now do. loadConfig() is
+ * the single source of the default, and if it changes the manifest follows it
+ * without anyone remembering to edit here.
+ *
+ * The boolean ones still call onByDefault rather than loadConfig, because they
+ * record the RAW env-parse semantics the engine applies at that layer, and
+ * routing those through config would report a different thing under the same
+ * name. That is deliberate and it is the reason this table still exists at all.
+ */
+/**
+ * The engine's own default for a config field, read out of the zod schema.
+ *
+ * S102, and this is the third attempt at the same question, so the reasoning is
+ * worth keeping:
+ *
+ *   1. The first version restated each default as a literal here. That is how a
+ *      THIRD copy in benchmark-locomo-official.ts came to say 'linear' while the
+ *      schema said 'additive', writing a fusion mode into every artefact that no
+ *      run ever used.
+ *   2. The second version called loadConfig(). Correct in principle and wrong in
+ *      fact: loadConfig caches at module level for the life of the process, so
+ *      the manifest recorded the config as of the first call rather than the run
+ *      it is describing. tests/unit/manifest-effective-config.test.ts caught it
+ *      by setting HYBRID_FUSION_MODE=linear and getting back 'additive'. That is
+ *      the exact defect being fixed, reintroduced by the fix.
+ *   3. This version reads the CURRENT process.env and falls back to the default
+ *      held in ConfigSchema. One source for the default, no cache, and the
+ *      recorded value is the value the run will actually use.
+ *
+ * `parse(undefined)` on a ZodDefault yields its default and is stable across zod
+ * versions, unlike reaching into `_def`.
+ */
+function schemaDefault(field: keyof typeof ConfigSchema.shape): string {
+  const shape = ConfigSchema.shape[field] as unknown as { parse: (v: unknown) => unknown };
+  return String(shape.parse(undefined));
+}
+
+/** Current env if set, otherwise the engine's own default. Never a literal. */
+function effective(envKey: string, field: keyof typeof ConfigSchema.shape): string {
+  const v = process.env[envKey];
+  return v !== undefined && v !== '' ? v : schemaDefault(field);
+}
+
 const EFFECTIVE_ENV_RESOLVERS: Partial<Record<(typeof TRACKED_ENV_VARS)[number], () => string>> = {
   EPISODES_ENABLED: () => String(onByDefault(process.env.EPISODES_ENABLED)),
   ENTITY_SPLIT_TEMPORAL: () => String(onByDefault(process.env.ENTITY_SPLIT_TEMPORAL)),
   ENTITY_BOOST_ENABLED: () => String(onByDefault(process.env.ENTITY_BOOST_ENABLED)),
   BI_TEMPORAL_ENABLED: () => String(onByDefault(process.env.BI_TEMPORAL_ENABLED)),
-  HYBRID_FUSION_MODE: () => process.env.HYBRID_FUSION_MODE ?? 'additive',
+  HYBRID_FUSION_MODE: () => effective('HYBRID_FUSION_MODE', 'hybridFusionMode'),
+  LEXICAL_WEIGHT: () => effective('LEXICAL_WEIGHT', 'lexicalWeight'),
+  VECTOR_WEIGHT: () => effective('VECTOR_WEIGHT', 'vectorWeight'),
+  FRESHNESS_HALF_LIFE_DAYS: () => effective('FRESHNESS_HALF_LIFE_DAYS', 'freshnessHalfLifeDays'),
+  CANDIDATE_OVERFETCH_MULTIPLIER: () => effective('CANDIDATE_OVERFETCH_MULTIPLIER', 'candidateOverfetchMultiplier'),
   // RETRIEVAL_FRESHEST_BY_SUBJECT stays default-OFF (golden value is `off`); the
   // engine resolves `?? 'off'`, so record that to stay honest about the default.
   RETRIEVAL_FRESHEST_BY_SUBJECT: () => (process.env.RETRIEVAL_FRESHEST_BY_SUBJECT ?? 'off').toLowerCase(),

@@ -1,9 +1,9 @@
 import { z } from 'zod';
 
 /**
- * zod 3 to 4. Two string formats whose zod 4 builders accept less than the zod 3
+ * S346, zod 3 to 4. Two string formats whose zod 4 builders accept less than the zod 3
  * builders this codebase was written against. Both stay at their zod 3 acceptance here, on
- * purpose, because this change is a dependency upgrade and must not change
+ * purpose, because this change is a dependency upgrade for an advisory and must not change
  * which writes the engine takes.
  *
  * Identifiers. zod 3's `z.string().uuid()` accepted any 8-4-4-4-12 hex string. zod 4's

@@ -1,4 +1,5 @@
 import type { InjectionPayload, CompiledMemory, InjectionConfig, MemoryRecord } from '../schema/memory.js';
+import { STUBBED_INJECTION_METADATA } from '../schema/memory.js';
 import type { IMemoryRepository } from '../repository/interface.js';
 import type { RetrievalResult } from '../retrieval/index.js';
 import { detectAllConflicts, buildConflictTagMap } from './conflict.js';
@@ -16,6 +17,35 @@ import { applyL2Defense } from '../security/read-defense/l2-scanner.js';
 
 const log = createLogger('inject');
 
+type RankedCandidate = RetrievalResult['candidates'][number];
+
+/**
+ * Map a ranked candidate to the memory it becomes in the payload. One mapping
+ * is used both for the pre-allocation L2 scan and for the payload, so L2 sees
+ * exactly what it would have seen after allocation.
+ */
+function toCompiledMemory(c: RankedCandidate): CompiledMemory {
+  return {
+    id: c.id,
+    claim: c.candidate.record.claim,
+    subject: c.candidate.record.subject,
+    scope: c.candidate.record.scope,
+    provenance: c.candidate.record.provenance,
+    trustClass: c.candidate.record.trustClass,
+    confidence: c.candidate.record.confidence,
+    createdAt: c.candidate.record.createdAt,
+    score: c.finalScore,
+    // S55: surface validFrom for age-aware staleness annotation in renderer.
+    validFrom: c.candidate.record.validFrom,
+    // S93: surface origin so a consumer can cite where the fact came from.
+    // Null for rows written without one, which is every row before S93.
+    origin: c.candidate.record.origin ?? null,
+    slot: 'fact' as const,
+    position: 'context' as const,
+    compressed: false,
+  };
+}
+
 /**
  * Build injection payload from retrieval results.
  */
@@ -26,13 +56,32 @@ export function buildInjectionPayload(
   config: InjectionConfig = DEFAULT_INJECTION_CONFIG,
   interactionPrefs: MemoryRecord[] = [],
   continuity: { currentFocus?: string; recentCorrections?: string[] } = {},
+  /**
+   * Packet H T0.5/T0.6: the limit the CALLER asked for, which is not `maxRules`
+   * -- `maxRules` is the cap the engine applies. When they differ the caller was
+   * served less than it requested, and until now nothing said so: the MCP
+   * surface answered a requested 100 with 15 and reported neither number.
+   * Undefined when the caller expressed no limit, in which case no shortfall
+   * can be claimed.
+   */
+  requestedLimit?: number,
 ): InjectionPayload {
   return spanSync('inject.run', () => {
     // S4: pass through INJECT_TOKEN_BUDGET (env, off by default). When set,
     // the compiler drops lowest-scored survivors that would push the
     // cumulative claim-token estimate past the cap, preventing silent LLM
     // context overflow on long-claim corpora.
-    const budget = compileBudget(retrievalResult.candidates, maxRules);
+    //
+    // W4 Track B L2 runs BEFORE allocation: a row refused after allocation had
+    // already spent the slot and token budget it was refused from, and nothing
+    // refilled them. Refused rows never reach the compiler, so the next-ranked
+    // clean rows fill both. Flag off => candidates pass through unchanged.
+    let allocatable = retrievalResult.candidates;
+    if (process.env.READ_INJECTION_DEFENSE_ENABLED === 'true') {
+      const survivors = new Set(applyL2Defense(allocatable.map(toCompiledMemory)).map((m) => m.id));
+      allocatable = allocatable.filter((c) => survivors.has(c.id));
+    }
+    const budget = compileBudget(allocatable, maxRules);
     const candidates = budget.candidates;
 
     if (budget.dropped.length > 0) {
@@ -46,22 +95,7 @@ export function buildInjectionPayload(
       );
     }
 
-    const memories: CompiledMemory[] = candidates.map((c) => ({
-      id: c.id,
-      claim: c.candidate.record.claim,
-      subject: c.candidate.record.subject,
-      scope: c.candidate.record.scope,
-      provenance: c.candidate.record.provenance,
-      trustClass: c.candidate.record.trustClass,
-      confidence: c.candidate.record.confidence,
-      createdAt: c.candidate.record.createdAt,
-      score: c.finalScore,
-      // S55: surface validFrom for age-aware staleness annotation in renderer.
-      validFrom: c.candidate.record.validFrom,
-      slot: 'fact' as const,
-      position: 'context' as const,
-      compressed: false,
-    }));
+    const memories: CompiledMemory[] = candidates.map(toCompiledMemory);
 
     const compressed = dedupFacts(memories);
 
@@ -86,14 +120,9 @@ export function buildInjectionPayload(
       }
     }
 
-    // W4 Track B L2: retrieval-time per-memory injection scan. Drops any
-    // retrieved memory whose claim matches an injection pattern before it
-    // reaches the answer model (catches memories that bypassed write-time L1).
-    // Flag off => working === compressed => byte-identical read path.
-    let working = compressed;
-    if (process.env.READ_INJECTION_DEFENSE_ENABLED === 'true') {
-      working = applyL2Defense(compressed);
-    }
+    // L2 already ran before allocation (above); running it again here would
+    // record each refused memory twice.
+    const working = compressed;
 
     const conflicts = detectAllConflicts(candidates);
     const conflictTagMap = buildConflictTagMap(candidates);
@@ -117,6 +146,7 @@ export function buildInjectionPayload(
         injected_ids: working.map((m) => m.id),
         injected_token_estimate: budget.estimatedTokens,
         budget_dropped: budget.dropped.length,
+        requested_limit: requestedLimit,
       });
     }
 
@@ -134,11 +164,23 @@ export function buildInjectionPayload(
         crossDomainHops: 0,
         inhibitionsSuppressed: 0,
         primingHits: 0,
+        stubbed: [...STUBBED_INJECTION_METADATA],
         queryType: retrievalResult.metadata.queryType,
         // S55: capture clock for age-aware annotations. Defaults to wall-clock
         // when caller doesn't override (production path); tests inject a fixed
         // ISO string for deterministic assertions.
         nowIso: nowIso ?? engineNow(),
+        // Packet H T0.6: the truncation notice. It rides on metadata rather
+        // than a new top-level field because metadata already flows to MCP and
+        // REST unchanged, so both surfaces gain the notice with no adapter
+        // work. Unconditional: it reports what happened whether or not the
+        // engine honours the caller's limit.
+        requestedLimit,
+        servedCount: working.length,
+        appliedCap: maxRules,
+        capEnforced: working.length >= maxRules,
+        budgetDropped: budget.dropped.length,
+        truncated: requestedLimit !== undefined && working.length < requestedLimit,
       },
     };
 
@@ -156,12 +198,19 @@ export function buildInjectionPayload(
 /**
  * Format injection payload with optional meta-memory header.
  */
-export async function formatForContextWithMeta(payload: InjectionPayload, repo?: IMemoryRepository): Promise<string> {
+export async function formatForContextWithMeta(
+  payload: InjectionPayload,
+  repo?: IMemoryRepository,
+  userId?: string,
+): Promise<string> {
   const lines: string[] = [];
 
-  if (repo) {
+  // NO HEADER WITHOUT A TENANT. Falling back to a default here would put the
+  // literal back one layer up, and a header that names the wrong tenant's
+  // subjects is worse than no header.
+  if (repo && userId) {
     try {
-      const meta = await buildMetaMemoryHeader(repo);
+      const meta = await buildMetaMemoryHeader(repo, userId);
       lines.push('[' + meta + ']');
       lines.push('');
     } catch {
@@ -221,8 +270,20 @@ function buildEntityProfiles(memories: CompiledMemory[]): string {
   const lines: string[] = [];
   lines.push('[Entity Profiles]');
 
+  // S89: the claim text here is a verbatim duplicate. Every claim printed in this
+  // block is printed again in the Memory Context list below it, so a subject with 3+
+  // memories pays for its top 5 claims twice. Measured this session: retrieval noise
+  // costs answers, k=6 to k=3 was worth 4 questions of 60, so duplicated text is not
+  // free. Default keeps the existing behaviour; INJECT_ENTITY_PROFILE_CLAIMS=false
+  // renders the grouping header alone, which is what gets measured before any flip.
+  const profileClaims = process.env.INJECT_ENTITY_PROFILE_CLAIMS !== 'false';
+
   for (const [subject, mems] of Array.from(bySubject.entries())) {
     if (mems.length < 3) continue;
+    if (!profileClaims) {
+      lines.push(subject + ' (' + mems.length + ' facts)');
+      continue;
+    }
     // Take top 5 by score for the bio
     const top = mems
       .slice()
@@ -303,7 +364,13 @@ export function buildAgeAnnotation(
     return '[' + validFrom.slice(0, 10) + '] ';
   }
 
-  if (queryType !== 'current-state') return '';
+  // S89: this threshold path was reachable only for current-state queries, and the
+  // classifier labels a plain lookup single-hop, so across three model runs on the S89
+  // eval it never executed once. A control that never fires is not a control.
+  // STALE_AGE_ALL_QUERY_TYPES widens it to every query type; unset preserves the
+  // previous behaviour exactly.
+  const widen = process.env.STALE_AGE_ALL_QUERY_TYPES === 'true';
+  if (!widen && queryType !== 'current-state') return '';
   if (!validFrom) return '';
 
   const thresholdMonths = parseInt(process.env.STALE_AGE_THRESHOLD_MONTHS || '24', 10);
@@ -318,6 +385,13 @@ export function buildAgeAnnotation(
 
   // YYYY-MM-DD slice of validFrom (canonical ISO date prefix).
   const datePrefix = validFrom.slice(0, 10);
+  // A bare date was measured to do nothing: the S89 oracle arm rendered every fact with
+  // its date and still asserted the superseded value 27 to 29 times of 32. The computed
+  // age is the part a model can act on without doing arithmetic against an implicit now.
+  // Only the widened path carries it, so current-state bench output is byte-identical.
+  if (widen) {
+    return '[as-of ' + datePrefix + ', ' + String(Math.round(ageMonths)) + ' months old] ';
+  }
   return '[as-of ' + datePrefix + '] ';
 }
 

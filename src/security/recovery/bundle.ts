@@ -25,7 +25,7 @@
 import { createCipheriv, createDecipheriv, randomBytes, scrypt, type ScryptOptions } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { KEY_NAMES, buildManifest, type KeyName, type RecoveryManifest } from './manifest.js';
+import { KEY_NAMES, buildManifest, sha256, type KeyName, type RecoveryManifest } from './manifest.js';
 
 /** Promise wrapper around scrypt that carries the options overload. */
 function scryptAsync(passphrase: string, salt: Buffer, keylen: number, options: ScryptOptions): Promise<Buffer> {
@@ -125,9 +125,36 @@ export class BundleFormatError extends Error {}
 export class BundleDecryptError extends Error {}
 
 /**
+ * Raised when a decrypted key disagrees with the manifest. GCM proves the
+ * payload was sealed under this passphrase, not that each key is the one the
+ * manifest fingerprinted. The message names the key and carries no key bytes.
+ */
+export type BundleKeyProblem = 'fingerprint' | 'not-in-bundle' | 'not-in-manifest';
+
+export class BundleKeyMismatchError extends Error {
+  readonly keyName: string;
+  readonly problem: BundleKeyProblem;
+
+  constructor(keyName: string, problem: BundleKeyProblem) {
+    const quoted = JSON.stringify(keyName);
+    super(
+      problem === 'fingerprint'
+        ? `Recovery bundle refused: key ${quoted} does not match the fingerprint in its manifest.`
+        : problem === 'not-in-bundle'
+          ? `Recovery bundle refused: key ${quoted} is missing from the bundle.`
+          : `Recovery bundle refused: key ${quoted} has no fingerprint in the manifest.`,
+    );
+    this.keyName = keyName;
+    this.problem = problem;
+  }
+}
+
+/**
  * Read and decrypt a recovery bundle. Throws {@link BundleFormatError} on a
  * malformed file and {@link BundleDecryptError} on a wrong passphrase or
- * tampered ciphertext (the GCM auth tag fails to verify).
+ * tampered ciphertext (the GCM auth tag fails to verify). Throws
+ * {@link BundleKeyMismatchError} when a key disagrees with the manifest's
+ * fingerprints; no key is returned unless every one passes.
  */
 export async function readRecoveryBundle(opts: ReadBundleOpts): Promise<RecoveryBundleContents> {
   const bundle = readFileSync(opts.bundlePath);
@@ -157,9 +184,21 @@ export async function readRecoveryBundle(opts: ReadBundleOpts): Promise<Recovery
     keys: Record<KeyName, string>;
   };
 
+  // Check every key against the producer's fingerprint (sha256 of the raw
+  // bytes base64 decoding gives back, which restore writes) before returning
+  // any, so a refusal happens before the restore writes a single file.
+  const listed: Record<string, unknown> = parsed.manifest?.key_fingerprints ?? {};
+  const held: Record<string, unknown> = parsed.keys ?? {};
+  const names = new Set<string>([...KEY_NAMES, ...Object.keys(listed), ...Object.keys(held)]);
   const keys = {} as Record<KeyName, Buffer>;
-  for (const name of KEY_NAMES) {
-    keys[name] = Buffer.from(parsed.keys[name], 'base64');
+  for (const name of names) {
+    const encoded = held[name];
+    if (typeof encoded !== 'string') throw new BundleKeyMismatchError(name, 'not-in-bundle');
+    const fingerprint = listed[name];
+    if (typeof fingerprint !== 'string') throw new BundleKeyMismatchError(name, 'not-in-manifest');
+    const key = Buffer.from(encoded, 'base64');
+    if (sha256(key) !== fingerprint) throw new BundleKeyMismatchError(name, 'fingerprint');
+    if ((KEY_NAMES as readonly string[]).includes(name)) keys[name as KeyName] = key;
   }
 
   return { manifest: parsed.manifest, keys };

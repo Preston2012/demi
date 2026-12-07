@@ -22,10 +22,15 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { callLLM } from '../src/llm/client.js';
+import { assertPreBenchGate } from '../src/benchmark/lib/pre-bench-gate.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 async function main() {
+  // R3 door: this is a paid run whose result becomes the archive every later
+  // number is judged against. The gate is here and not in the launchers because
+  // the runner is the one place every entry point arrives at.
+  assertPreBenchGate('locomo');
   const command = process.argv[2];
   if (!command) {
     console.error(
@@ -109,7 +114,11 @@ async function main() {
     console.log(`Extracting facts (starting from question ${startFrom})...`);
     console.log('This will take a while and costs ~$5-15 with Haiku.');
 
-    const cache = await extractAllFacts(entries, cachePath, anthropicKey, {
+    // S95: the key param is vestigial. extractAllFacts does `void apiKey` and
+    // the engine callLLM reads provider keys from env since S65, so the guard
+    // above accepting EITHER provider is correct and this argument only has to
+    // satisfy the back-compat signature.
+    const cache = await extractAllFacts(entries, cachePath, anthropicKey ?? '', {
       batchDelay: 200,
       startFrom,
     });
@@ -156,7 +165,8 @@ async function main() {
     const report = await runLongMemEval(entries, factsCache, config, {
       maxRules: 20,
       answerFn: createAnswerFn(),
-      judgeApiKey: anthropicKey,
+      // Vestigial for the same reason: judgeAnswer does `void apiKey`.
+      judgeApiKey: anthropicKey ?? '',
       limit,
     });
 
@@ -260,7 +270,11 @@ function createAnswerFn(): (injectionText: string, question: string) => Promise<
     return async (injectionText: string, question: string) => {
       const system = `Answer questions about a user based on memory context. Answer concisely.\n\n${injectionText}`;
       try {
-        return await callLLM(model, system, question, 200, 0, false, {
+        // S95: this call passed SEVEN arguments to a six-argument function. The
+        // `false` sat in the opts slot and the options object fell off the end,
+        // so the cacheKey was never applied and every answer here has been made
+        // without prefix-cache routing. Six arguments, opts last.
+        return await callLLM(model, system, question, 200, 0, {
           cacheKey: 'demiurge:scripts-benchmark:answer:v1',
         });
       } catch (err) {

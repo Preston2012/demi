@@ -24,6 +24,7 @@
 
 import Database from 'better-sqlite3-multiple-ciphers';
 import { existsSync, statSync } from 'node:fs';
+import { openCipherDb } from '../src/db/cipher-open.js';
 
 interface Args {
   src: string;
@@ -174,10 +175,13 @@ function main(): void {
   }
 
   // Verify: reopen with key, count rows.
-  const verify = new Database(args.dst);
+  // S102: the verify open goes through the shared helper. The ATTACH above
+  // does NOT, and must not: attaching a second encrypted database uses a
+  // schema-qualified pragma on an already-open handle, which is a different
+  // operation from opening one, and folding it in would make the helper lie
+  // about what it guarantees.
+  const verify = openCipherDb(args.dst, { key: args.key });
   try {
-    verify.pragma(`key = "x'${args.key}'"`);
-    verify.pragma('cipher_compatibility = 4');
     const tables = verify
       .prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
       .all() as { name: string }[];

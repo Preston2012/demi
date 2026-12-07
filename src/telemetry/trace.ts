@@ -18,6 +18,8 @@ import { shouldSample } from './sampling.js';
 import { createHash } from 'node:crypto';
 import { redactObject } from '../security/redact.js';
 import { offByDefault } from '../config/flag-defaults.js';
+import { capturedText } from '../config/content-capture.js';
+import { boundedJson } from './bound-text.js';
 import type {
   Trace,
   Span,
@@ -235,7 +237,7 @@ export function recordDecision(opts: {
     span_id: ctx.span_stack[ctx.span_stack.length - 1],
     decision_type: opts.decision_type,
     branch_taken: opts.branch_taken,
-    inputs_json: opts.inputs ? JSON.stringify(opts.inputs) : undefined,
+    inputs_json: opts.inputs ? boundedJson(opts.inputs) : undefined,
     confidence: opts.confidence,
     outcome: opts.outcome,
     duration_ms: opts.duration_ms,
@@ -259,7 +261,7 @@ export function recordRefusal(opts: {
     trace_id: ctx.trace_id,
     refusal_type: opts.refusal_type,
     reason: opts.reason,
-    evidence_json: opts.evidence ? JSON.stringify(opts.evidence) : undefined,
+    evidence_json: opts.evidence ? boundedJson(opts.evidence) : undefined,
     calibration_score: opts.calibration_score,
     created_at: new Date().toISOString(),
   };
@@ -279,7 +281,7 @@ export function recordConflict(opts: {
   const ev: ConflictEvent = {
     conflict_set_id: randomUUID(),
     trace_id: ctx.trace_id,
-    member_ids_json: JSON.stringify(opts.member_ids),
+    member_ids_json: boundedJson(opts.member_ids),
     resolution: opts.resolution,
     asof: opts.asof,
     surfaced: opts.surfaced,
@@ -424,6 +426,8 @@ export function recordRetrieval(opts: {
   }>;
   candidates_total: number;
   weights: Record<string, number>;
+  /** Packet H T0.4: the fusion mode that produced this ranking. */
+  fusion_mode?: string;
   duration_ms: number;
 }): string | null {
   const ctx = _als.getStore();
@@ -432,20 +436,26 @@ export function recordRetrieval(opts: {
   if (!shouldSample('retrieval').sampled) return null;
   const retrieval_id = randomUUID();
   const trace_id = ctx?.trace_id ?? randomUUID();
-  // Truncate the query for storage; full hash retained for cross-event joins.
+  // PROD-02: the row keeps query_sha, the full sha256, which is all the weight
+  // tuner and the cross-event joins read. The words themselves are written only
+  // when an operator arms DEMIURGE_BENCH_CONTENT_CAPTURE for diagnostics (boot
+  // refuses it in production without the override), truncated to 500
+  // characters, and the retention sweep blanks them after QUERY_TEXT_RETENTION_DAYS.
+  // The column is NOT NULL on every existing store, so "no text" is ''.
   const truncatedQuery = opts.query.length > 500 ? opts.query.slice(0, 500) : opts.query;
   const query_sha = createHash('sha256').update(opts.query).digest('hex');
   const ev: RetrievalEvent = {
     retrieval_id,
     trace_id,
-    query: truncatedQuery,
+    query: capturedText(truncatedQuery) ?? '',
     query_sha,
     query_type: opts.query_type,
     user_id: opts.user_id,
     conversation_id: opts.conversation_id,
-    candidates_json: JSON.stringify(opts.candidates),
+    candidates_json: boundedJson(opts.candidates),
     candidates_total: opts.candidates_total,
-    weights_json: JSON.stringify(opts.weights),
+    weights_json: boundedJson(opts.weights),
+    fusion_mode: opts.fusion_mode,
     duration_ms: opts.duration_ms,
     created_at: new Date().toISOString(),
   };
@@ -462,6 +472,8 @@ export function recordInjection(opts: {
   injected_ids: string[];
   injected_token_estimate?: number;
   budget_dropped: number;
+  /** Packet H T0.5: what the caller asked for. `truncated` is derived from it. */
+  requested_limit?: number;
 }): void {
   const ctx = _als.getStore();
   const storage = getStorage();
@@ -471,10 +483,14 @@ export function recordInjection(opts: {
     injection_id: randomUUID(),
     trace_id: ctx?.trace_id ?? randomUUID(),
     retrieval_id: opts.retrieval_id,
-    injected_ids_json: JSON.stringify(opts.injected_ids),
+    injected_ids_json: boundedJson(opts.injected_ids),
     injected_count: opts.injected_ids.length,
     injected_token_estimate: opts.injected_token_estimate,
     budget_dropped: opts.budget_dropped,
+    requested_limit: opts.requested_limit,
+    // Derived here rather than passed, so a caller cannot report a served count
+    // and a truncation flag that disagree with each other.
+    truncated: opts.requested_limit !== undefined && opts.injected_ids.length < opts.requested_limit,
     created_at: new Date().toISOString(),
   };
   storage.enqueue({ kind: 'injection', payload: ev });

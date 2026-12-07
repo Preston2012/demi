@@ -12,8 +12,15 @@ const m1 = {
   claim: 'User started learning Python',
   subject: 'skills',
   scope: 'global' as const,
-  provenance: 'user' as const,
-  trustClass: 'user-confirmed' as const,
+  // S95: 'user' is not a Provenance. The union is user-confirmed,
+  // llm-extracted-confident, llm-extracted-quarantine, imported. This fixture
+  // has been feeding the injection compiler a value outside its own schema and
+  // no compiler ever saw it, because scripts/ was never type checked.
+  provenance: 'user-confirmed' as const,
+  // S95: and trustClass was carrying a Provenance value. The TrustClass union
+  // is confirmed, auto-approved, quarantined, rejected. Both fields on this
+  // fixture were wrong and neither was ever compiled.
+  trustClass: 'confirmed' as const,
   confidence: 0.9,
   createdAt: '2024-01-15T10:00:00.000Z',
   validFrom: '2024-01-15T10:00:00.000Z',
@@ -28,8 +35,15 @@ const m2 = {
   claim: 'User learned Flask framework',
   subject: 'skills',
   scope: 'global' as const,
-  provenance: 'user' as const,
-  trustClass: 'user-confirmed' as const,
+  // S95: 'user' is not a Provenance. The union is user-confirmed,
+  // llm-extracted-confident, llm-extracted-quarantine, imported. This fixture
+  // has been feeding the injection compiler a value outside its own schema and
+  // no compiler ever saw it, because scripts/ was never type checked.
+  provenance: 'user-confirmed' as const,
+  // S95: and trustClass was carrying a Provenance value. The TrustClass union
+  // is confirmed, auto-approved, quarantined, rejected. Both fields on this
+  // fixture were wrong and neither was ever compiled.
+  trustClass: 'confirmed' as const,
   confidence: 0.9,
   createdAt: '2024-03-20T10:00:00.000Z',
   validFrom: '2024-03-20T10:00:00.000Z',
@@ -44,8 +58,15 @@ const m3 = {
   claim: 'User deployed first web app',
   subject: 'skills',
   scope: 'global' as const,
-  provenance: 'user' as const,
-  trustClass: 'user-confirmed' as const,
+  // S95: 'user' is not a Provenance. The union is user-confirmed,
+  // llm-extracted-confident, llm-extracted-quarantine, imported. This fixture
+  // has been feeding the injection compiler a value outside its own schema and
+  // no compiler ever saw it, because scripts/ was never type checked.
+  provenance: 'user-confirmed' as const,
+  // S95: and trustClass was carrying a Provenance value. The TrustClass union
+  // is confirmed, auto-approved, quarantined, rejected. Both fields on this
+  // fixture were wrong and neither was ever compiled.
+  trustClass: 'confirmed' as const,
   confidence: 0.9,
   createdAt: '2024-05-01T10:00:00.000Z',
   validFrom: '2024-05-01T10:00:00.000Z',
@@ -95,6 +116,8 @@ function probeQuery(query: string, fmt: string, label: string, expectChronologic
       crossDomainHops: 0,
       inhibitionsSuppressed: 0,
       primingHits: 0,
+      stubbed: ['hubExpansions', 'crossDomainHops', 'inhibitionsSuppressed', 'primingHits'],
+      capEnforced: false,
       queryType: 'temporal',
       nowIso: '2024-06-01T00:00:00.000Z',
     },

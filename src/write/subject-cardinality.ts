@@ -73,6 +73,11 @@ const SUBJECT_SYNONYMS: Record<string, string> = {
   career: 'occupation',
   company: 'employer',
   'current employer': 'employer',
+  // S86: the extraction prompt suggests "workplace" as a subject category
+  // (extract/index.ts), but it had no registry entry and fell through to the
+  // multi-valued default, so employer changes written under it accumulated and
+  // never superseded. Map it to the single-valued canonical.
+  workplace: 'employer',
   title: 'job_title',
   role: 'current_role',
   earnings: 'income',
@@ -102,11 +107,60 @@ export function normalizeSubject(subject: string): string {
 }
 
 /**
+ * Packet H tier 1d, gate 2: subjects the store census promoted, if any.
+ *
+ * Held as a module-level set rather than threaded through every caller because
+ * isSingleValuedSubject is called from the write hot path, from the retrieval
+ * side and from the steering layer, none of which has a repository handle. The
+ * set is EXTRA -- see isSingleValuedSubject, which consults the hardcoded
+ * registry first and can only ever gain entries from here, never lose them.
+ *
+ * Empty until installCensusPromotions is called, which happens at boot only
+ * when DEMIURGE_CARDINALITY_CENSUS is on. Nothing else may write it.
+ */
+let censusPromoted: ReadonlySet<string> = new Set();
+
+/**
+ * Install the census result. Idempotent, and the last call wins.
+ *
+ * Entries already in SINGLE_VALUED_SUBJECTS are dropped rather than stored: a
+ * promotion that duplicates the floor is not a promotion, and keeping the two
+ * sets disjoint means getCensusPromotions() reports exactly what the census
+ * ADDED, which is the number worth watching.
+ */
+export function installCensusPromotions(subjects: Iterable<string>): void {
+  const extra = new Set<string>();
+  for (const s of subjects) {
+    const key = normalizeSubject(s);
+    if (!SINGLE_VALUED_SUBJECTS.has(key)) extra.add(key);
+  }
+  censusPromoted = extra;
+}
+
+/** What the census added on top of the hardcoded registry. For tests and ops. */
+export function getCensusPromotions(): ReadonlySet<string> {
+  return censusPromoted;
+}
+
+/** Drop every census promotion, returning to the hardcoded registry alone. */
+export function clearCensusPromotions(): void {
+  censusPromoted = new Set();
+}
+
+/**
  * True when the subject is single-valued (supersedable). Multi-valued and
  * unknown subjects return false (additive, never supersede). This gate prevents
  * lexical-Jaccard over-supersession from destroying multi-valued facts.
+ *
+ * Packet H tier 1d, gate 2: the hardcoded registry is consulted FIRST and is a
+ * floor the census cannot lower. The census may only widen this predicate,
+ * never narrow it, because the two error directions are not symmetric: failing
+ * to supersede keeps a stale fact alive, while superseding a multi-valued
+ * subject sets invalid_at on a fact that was still true.
  */
 export function isSingleValuedSubject(subject: string): boolean {
   if (!subject) return false;
-  return SINGLE_VALUED_SUBJECTS.has(normalizeSubject(subject));
+  const key = normalizeSubject(subject);
+  if (SINGLE_VALUED_SUBJECTS.has(key)) return true;
+  return censusPromoted.has(key);
 }

@@ -52,6 +52,17 @@ export interface AssertionTriple {
    * "give me every triple in this conflict cluster" is O(log n).
    */
   conflict_set_id: string | null;
+  /**
+   * Packet D: canonical grouping key, `entities.canonical_key + '::' + slot`.
+   *
+   * Optional rather than required so every existing object-literal construction
+   * site keeps compiling under `strict`. Null means "not comparable" (the entity
+   * did not resolve, or the predicate carries no slot meaning) and is NEVER a
+   * residual bucket: see buildSlotKey in src/plan/slot-vocabulary.ts.
+   *
+   * Populated only when SLOT_KEY_ENABLED=true. Read by nothing.
+   */
+  slot_key?: string | null;
 }
 
 // ----------------------------------------------------------------------------

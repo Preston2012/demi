@@ -1,7 +1,7 @@
 /**
  * W4 Track A: STONE bench-runner wiring helper.
  *
- * W3 shipped the Materializer behind the MATERIALIZER_ENABLED flag, but
+ * W3 deployed the Materializer behind the MATERIALIZER_ENABLED flag, but
  * bench runners construct dispatch without a StoneStore. dispatch.ingest's
  * flag-on branch requires a STONE sequence number to fire, so until this
  * lands the materializer was silently disabled in every bench measurement

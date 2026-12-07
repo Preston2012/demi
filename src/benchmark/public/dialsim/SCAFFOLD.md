@@ -48,4 +48,4 @@ v1.1 (Oct 2025) added unanswerable multi-hop questions.
 
 ## Why deferred
 
-S48 closes with two product wins shipped (per-fact MAB +11pp / refined CloneMem prompt). DialSim wiring is a multi-hour build, not a 2-min change. Better to ship S48 wins clean, then dedicate a focused session to DialSim.
+S48 closes with two product wins deployed (per-fact MAB +11pp / refined CloneMem prompt). DialSim wiring is a multi-hour build, not a 2-min change. Better to ship S48 wins clean, then dedicate a focused session to DialSim.

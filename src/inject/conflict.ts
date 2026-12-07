@@ -101,7 +101,16 @@ function buildConflictMessage(
     return `Memory conflicts with ${conflictId} (not in current result set).`;
   }
 
-  const conflictDate = new Date(conflicting.candidate.record.updatedAt).toLocaleDateString();
+  // S89: validity time, not write time. Reporting updatedAt here means an imported
+  // 2015 fact is described as context from its import date, which is false about the
+  // one thing the sentence claims. ISO slice rather than toLocaleDateString so the
+  // same record renders identically on every host.
+  const conflictRec = conflicting.candidate.record;
+  const conflictBasis = conflictRec.validFrom ?? conflictRec.updatedAt;
+  const parsed = new Date(conflictBasis);
+  const conflictDate = Number.isNaN(parsed.getTime())
+    ? new Date(conflictRec.updatedAt).toISOString().slice(0, 10)
+    : parsed.toISOString().slice(0, 10);
 
   return `Earlier context from ${conflictDate} disagrees. Review recommended.`;
 }
@@ -180,6 +189,17 @@ export function buildConflictTagMap(candidates: FinalScoredCandidate[]): Map<str
     const related = group.filter((c) => !tags.has(c.id));
     if (related.length < 2) continue;
 
+    // S89: which of two conflicting claims is current is a VALIDITY-time question, not a
+    // write-time one. Ordering by updatedAt means a backfill that writes history last
+    // tags the oldest fact CURRENT, and it ties whenever two records are written in the
+    // same second, sending a resolvable pair to CONFLICT-UNRESOLVED. Prefer validFrom and
+    // fall back to updatedAt, the same precedence the framing block uses for age.
+    const validityTime = (c: FinalScoredCandidate): number => {
+      const rec = c.candidate.record;
+      const v = rec.validFrom ? new Date(rec.validFrom).getTime() : Number.NaN;
+      return Number.isNaN(v) ? new Date(rec.updatedAt).getTime() : v;
+    };
+
     // Only tag if claims are actually different and related
     for (let i = 0; i < related.length; i++) {
       for (let j = i + 1; j < related.length; j++) {
@@ -188,8 +208,8 @@ export function buildConflictTagMap(candidates: FinalScoredCandidate[]): Map<str
         if (!claimsRelated(a.candidate.record.claim, b.candidate.record.claim)) continue;
         if (tags.has(a.id) || tags.has(b.id)) continue;
 
-        const aTime = new Date(a.candidate.record.updatedAt).getTime();
-        const bTime = new Date(b.candidate.record.updatedAt).getTime();
+        const aTime = validityTime(a);
+        const bTime = validityTime(b);
         if (aTime > bTime) {
           tags.set(a.id, '[CURRENT]');
           tags.set(b.id, '[SUPERSEDED]');

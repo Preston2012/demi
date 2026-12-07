@@ -15,6 +15,9 @@ SERVICE_USER="${DEMIURGE_SERVICE_USER:-demiurge}"
 KEY_DIR="${DEMIURGE_KEY_DIR:-/etc/demiurge/keys}"
 DATA_DIR="${DEMIURGE_DATA_DIR:-/var/lib/demiurge}"
 LOG_DIR="${DEMIURGE_LOG_DIR:-/var/log/demiurge}"
+INSTALL_DIR="${DEMIURGE_INSTALL_DIR:-/usr/local/lib/demiurge}"
+ENV_FILE="${DEMIURGE_ENV_FILE:-/etc/demiurge/demiurge.env}"
+NODE_BIN="$(command -v node || echo /usr/bin/node)"
 ENGINE_PORT="${DEMIURGE_PORT:-3100}"
 RECOVERY_BUNDLE_PATH="${DEMIURGE_RECOVERY_BUNDLE_PATH:-}"  # operator-supplied destination
 
@@ -82,6 +85,23 @@ chmod 750 "$DATA_DIR" "$LOG_DIR"
 
 echo "  OK: $KEY_DIR (0700), $DATA_DIR (0750), $LOG_DIR (0750)."
 
+# S291 / F-007: rotate the engine's log stream. Before this the unit appended
+# to engine.log forever with no size cap and no rotation, and nothing in an
+# erasure reaches a log file. See systemd/demiurge.logrotate for what the
+# stream may contain and what stays the operator's.
+LOGROTATE_SRC="$(dirname "$0")/../systemd/demiurge.logrotate"
+if [ -f "$LOGROTATE_SRC" ] && [ -d /etc/logrotate.d ]; then
+  sed -e "s|__LOG_DIR__|$LOG_DIR|g" -e "s|__SERVICE_USER__|$SERVICE_USER|g" \
+    "$LOGROTATE_SRC" > /etc/logrotate.d/demiurge
+  chmod 644 /etc/logrotate.d/demiurge
+  echo "  OK: /etc/logrotate.d/demiurge (daily, 14 kept)."
+else
+  # Named rather than skipped in silence. An absent rotation reads exactly like
+  # one that is installed and working until the disk fills.
+  echo "  WARN: logrotate config NOT installed (no /etc/logrotate.d or missing $LOGROTATE_SRC)."
+  echo "        $LOG_DIR/engine.log will grow without bound. Install rotation by hand."
+fi
+
 # ===== Key generation (calls install-vault.sh from W4.5) =====
 echo "[4/8] Generate master keys..."
 
@@ -115,7 +135,7 @@ fi
 
 # Call the Node CLI to write the bundle (TS impl in src/cli/rebundle.ts handles
 # scrypt + AES-GCM + bundle format).
-sudo -u "$SERVICE_USER" node /usr/local/lib/demiurge/cli/rebundle.js \
+sudo -u "$SERVICE_USER" "$NODE_BIN" "$INSTALL_DIR/dist/cli/rebundle.js" \
   --bundle-path "$RECOVERY_BUNDLE_PATH" \
   --key-dir "$KEY_DIR" \
   --mode initial-install
@@ -125,10 +145,50 @@ echo "  OK: recovery bundle written to $RECOVERY_BUNDLE_PATH."
 # ===== Engine binary install =====
 echo "[6/8] Engine binary..."
 
-# npm-install path (vs a prebuilt binary release). The package ships the engine
-# plus the compiled CLI commands the shims above invoke.
-npm install -g demiurge@latest 2>&1 | tail -3
-echo "  OK: demiurge installed via npm -g."
+# S93 (A27): this used to run `npm install -g demiurge@latest`, as root, from
+# the public registry. The package is not published under that name, so the
+# command either failed or executed whoever owned it. Install from the source
+# tree the operator supplied instead. SOURCE_DIR defaults to the checkout this
+# script is running from.
+SOURCE_DIR="${DEMIURGE_SOURCE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+
+if [[ ! -f "$SOURCE_DIR/package.json" ]]; then
+  echo "ERROR: no package.json at $SOURCE_DIR. Set DEMIURGE_SOURCE_DIR to the Demiurge checkout." >&2
+  exit 1
+fi
+
+echo "  Building from $SOURCE_DIR ..."
+( cd "$SOURCE_DIR" && npm ci --ignore-scripts && npm rebuild better-sqlite3-multiple-ciphers && npm run build ) 2>&1 | tail -3
+
+mkdir -p "$INSTALL_DIR"
+cp -a "$SOURCE_DIR/dist" "$SOURCE_DIR/node_modules" "$SOURCE_DIR/package.json" "$INSTALL_DIR/"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
+
+if [[ ! -f "$INSTALL_DIR/dist/index.js" ]]; then
+  echo "ERROR: build produced no $INSTALL_DIR/dist/index.js." >&2
+  exit 1
+fi
+
+printf '#!/usr/bin/env bash\nexec %s %s/dist/cli/index.js "$@"\n' "$NODE_BIN" "$INSTALL_DIR" > /usr/local/bin/demiurge
+chmod 755 /usr/local/bin/demiurge
+echo "  OK: engine at $INSTALL_DIR, CLI shim at /usr/local/bin/demiurge."
+
+# ===== Engine secrets =====
+# Both are required for a production boot and neither can live in the unit as
+# an Environment= line, because `systemctl show` prints those to any local user.
+if [[ -f "$ENV_FILE" ]] && [[ -z "${FORCE_REINSTALL:-}" ]]; then
+  echo "  OK: $ENV_FILE already exists, reusing."
+else
+  mkdir -p "$(dirname "$ENV_FILE")"
+  install -m 600 -o "$SERVICE_USER" -g "$SERVICE_USER" /dev/null "$ENV_FILE"
+  {
+    echo "DEMIURGE_API_KEY=$(openssl rand -hex 32)"
+    # od, not xxd: xxd ships with vim-common and is absent on minimal images.
+    echo "DEMIURGE_DB_KEY=$(od -An -v -tx1 "$KEY_DIR/db.key" | tr -d ' \n')"
+    echo "DEMIURGE_PORT=$ENGINE_PORT"
+  } > "$ENV_FILE"
+  echo "  OK: $ENV_FILE written (0600, $SERVICE_USER)."
+fi
 
 # ===== Initialize DBs =====
 echo "[7/8] Initialize encrypted databases..."
@@ -162,7 +222,8 @@ Environment=VAULT_DB_ENCRYPTION_ENABLED=true
 Environment=VAULT_EXTRACTION_DETECTION_ENABLED=true
 Environment=VAULT_INJECTION_DETECTION_ENABLED=true
 Environment=NODE_ENV=production
-ExecStart=/usr/local/bin/demiurge
+EnvironmentFile=$ENV_FILE
+ExecStart=$NODE_BIN $INSTALL_DIR/dist/index.js
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:$LOG_DIR/engine.log
@@ -176,13 +237,28 @@ systemctl daemon-reload
 systemctl enable demiurge.service
 systemctl start demiurge.service
 
-sleep 3
-if systemctl is-active --quiet demiurge.service; then
-  echo "  OK: demiurge.service active."
-else
-  echo "  ERROR: demiurge.service failed to start. Check journalctl -u demiurge." >&2
+# S93: is-active alone reads true during a Restart=on-failure loop, so it
+# cannot tell a running engine from one crashing every 5 seconds. Ask the
+# engine. /api/v1/health is the auth-exempt probe (src/rest/routes.ts).
+HEALTHY=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  sleep 2
+  # node, not curl: node is already a hard requirement checked above, curl is
+  # not. Same probe the Dockerfile HEALTHCHECK uses.
+  if "$NODE_BIN" -e "fetch('http://127.0.0.1:$ENGINE_PORT/api/v1/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" >/dev/null 2>&1; then
+    HEALTHY=1
+    break
+  fi
+done
+
+if [[ -z "$HEALTHY" ]]; then
+  echo "  ERROR: demiurge.service never answered /api/v1/health on port $ENGINE_PORT." >&2
+  echo "         systemctl status: $(systemctl is-active demiurge.service)" >&2
+  echo "         Logs: $LOG_DIR/engine.err.log" >&2
   exit 1
 fi
+echo "  OK: demiurge.service active and answering /api/v1/health."
+
 
 echo ""
 echo "==========================================="
@@ -200,7 +276,7 @@ echo "  WRITE DOWN THE RECOVERY PASSPHRASE NOW IF YOU HAVEN'T."
 echo "  Lost passphrase + lost keys = lost data. By design."
 echo ""
 echo "  Next steps:"
-echo "    - Verify the engine is healthy:  curl http://localhost:$ENGINE_PORT/health"
+echo "    - Verify the engine is healthy:  curl http://localhost:$ENGINE_PORT/api/v1/health"
 echo "    - Configure backups:             demiurge-restore --help"
 echo "    - Generate handover document:    demiurge-handover --help"
 echo ""

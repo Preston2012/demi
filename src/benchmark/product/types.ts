@@ -91,6 +91,10 @@ export interface ProductReport {
     mode: 'mini' | 'full';
     answerModel: string;
     judgeModel: string;
+    /** S95: which judge system-slot config graded this run. Present from
+     *  `canonical-system-s95` on; absent means the pre-S95 duplicate strict
+     *  prompt, and the two are not the same measurement. */
+    judgeSystem?: string;
     maxRules: number;
     seed?: number;
   };

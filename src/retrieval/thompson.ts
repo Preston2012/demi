@@ -2,6 +2,7 @@ import { join } from 'node:path';
 
 import type { FinalScoredCandidate } from './scorer.js';
 import { createLogger } from '../config.js';
+import { capturedText, contentHash } from '../config/content-capture.js';
 
 const log = createLogger('thompson-shadow');
 
@@ -22,7 +23,7 @@ const log = createLogger('thompson-shadow');
  * Shadow log format (JSONL):
  * {
  *   timestamp: string,
- *   query: string,
+ *   queryHash: string,
  *   deterministicRanking: [{ id, score }],
  *   thompsonRanking: [{ id, sampledScore }],
  *   betaParams: { [memoryId]: { alpha, beta } }
@@ -31,7 +32,19 @@ const log = createLogger('thompson-shadow');
 
 export interface ThompsonShadowEntry {
   timestamp: string;
-  query: string;
+  /**
+   * S291 / F-007: the query as a short sha256 rather than the query.
+   *
+   * This file is append-only, lands in `config.backupPath`, and no erasure
+   * reaches it. It also writes on every retrieval, because
+   * THOMPSON_SHADOW_ENABLED defaults true, so the untruncated question this
+   * used to carry was the user's own words on disk in a default deployment.
+   * The hash still groups a run's rows by the question that produced them,
+   * which is what a ranking comparison needs.
+   */
+  queryHash: string;
+  /** The text itself, and only when DEMIURGE_BENCH_CONTENT_CAPTURE is armed. */
+  query?: string;
   deterministicRanking: { id: string; score: number }[];
   thompsonRanking: { id: string; sampledScore: number }[];
   betaParams: Record<string, { alpha: number; beta: number }>;
@@ -105,9 +118,7 @@ function sampleBeta(alpha: number, beta: number): number {
  * Generate Thompson Sampling ranking for comparison with deterministic.
  * Returns the Thompson-ranked list (does not affect production).
  */
-export function generateThompsonRanking(
-  candidates: FinalScoredCandidate[],
-): { id: string; sampledScore: number }[] {
+export function generateThompsonRanking(candidates: FinalScoredCandidate[]): { id: string; sampledScore: number }[] {
   const sampled = candidates.map((c) => {
     const params = getBetaParams(c.id);
     return {
@@ -172,11 +183,7 @@ function scheduleFlush(logDir: string): void {
   setImmediate(() => flushShadowBuffer(logDir));
 }
 
-export function logShadowComparison(
-  query: string,
-  deterministicRanking: FinalScoredCandidate[],
-  logDir: string,
-): void {
+export function logShadowComparison(query: string, deterministicRanking: FinalScoredCandidate[], logDir: string): void {
   try {
     const thompsonRanking = generateThompsonRanking(deterministicRanking);
 
@@ -185,9 +192,11 @@ export function logShadowComparison(
       params[c.id] = getBetaParams(c.id);
     }
 
+    const captured = capturedText(query);
     const entry: ThompsonShadowEntry = {
       timestamp: new Date().toISOString(),
-      query,
+      queryHash: contentHash(query),
+      ...(captured === undefined ? {} : { query: captured }),
       deterministicRanking: deterministicRanking.map((c) => ({
         id: c.id,
         score: c.finalScore,
@@ -224,10 +233,7 @@ export async function flushShadowLog(logDir: string): Promise<void> {
  * V1: This function exists but is not called automatically.
  * Learn layer v1.1 will wire feedback signals to this.
  */
-export function updateBetaParams(
-  memoryId: string,
-  positive: boolean,
-): void {
+export function updateBetaParams(memoryId: string, positive: boolean): void {
   const params = getBetaParams(memoryId);
   if (positive) {
     params.alpha += 1;

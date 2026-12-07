@@ -174,6 +174,9 @@ export function runTelemetryMigrations(db: Database.Database): void {
       candidates_json TEXT NOT NULL,
       candidates_total INTEGER NOT NULL,
       weights_json TEXT NOT NULL,
+      -- Packet H T0.4: which fusion mode actually ranked these candidates.
+      -- weights_json alone described a scoring path that may not have run.
+      fusion_mode TEXT,
       duration_ms INTEGER NOT NULL,
       created_at TEXT NOT NULL
     );
@@ -188,6 +191,10 @@ export function runTelemetryMigrations(db: Database.Database): void {
       injected_count INTEGER NOT NULL,
       injected_token_estimate INTEGER,
       budget_dropped INTEGER NOT NULL DEFAULT 0,
+      -- Packet H T0.5: what the caller asked for, and whether it got less.
+      -- budget_dropped counts compiler drops, which is not the same question.
+      requested_limit INTEGER,
+      truncated INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -212,36 +219,141 @@ export function runTelemetryMigrations(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_retrievals_qsha ON retrievals(query_sha);
     CREATE INDEX IF NOT EXISTS idx_injections_retrieval ON injections(retrieval_id);
   `);
+
+  addMissingColumns(db);
 }
 
 /**
- * Prune events older than `retentionDays`. Run via cron.
- * Idempotent; safe to call repeatedly.
+ * Packet H: additive column migration for telemetry DBs that already exist.
+ *
+ * Every statement above is CREATE ... IF NOT EXISTS, which is idempotent for a
+ * fresh file and a no-op for an existing one -- including when the existing
+ * table is missing a column the CREATE now declares. The live telemetry DB is
+ * 35.9 MB and predates these columns, so without an explicit ALTER the new
+ * fields would exist only in tests and every production INSERT would fail on an
+ * unknown column. Mirrors the pragma-guarded pattern the memory DB already uses
+ * (src/repository/sqlite/migrations.ts).
+ *
+ * Adding a column here is safe and repeatable; removing one is not supported.
  */
-export function pruneOldEvents(db: Database.Database, retentionDays: number): void {
-  const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+function addMissingColumns(db: Database.Database): void {
+  const additions: Array<{ table: string; column: string; ddl: string }> = [
+    { table: 'retrievals', column: 'fusion_mode', ddl: 'ALTER TABLE retrievals ADD COLUMN fusion_mode TEXT' },
+    {
+      table: 'injections',
+      column: 'requested_limit',
+      ddl: 'ALTER TABLE injections ADD COLUMN requested_limit INTEGER',
+    },
+    {
+      table: 'injections',
+      column: 'truncated',
+      ddl: 'ALTER TABLE injections ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0',
+    },
+  ];
 
-  // A6: parameterize the cutoff via prepare/run instead of interpolating
-  // the ISO string into the SQL text. The previous form was technically
-  // safe (cutoff is internally derived from retentionDays, not user
-  // input), but it was a SQLi-shape footgun, one careless future caller
-  // and the interpolated form becomes exploitable. The DELETEs run in
-  // child-first order so foreign-key references resolve before parents
-  // disappear; that ordering is preserved here.
-  const prune = (sql: string) => db.prepare(sql).run(cutoff);
-  prune(`DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE started_at < ?)`);
-  // B1a: child-first, injections reference retrievals.
-  prune(`DELETE FROM injections WHERE retrieval_id IN (SELECT retrieval_id FROM retrievals WHERE created_at < ?)`);
-  prune(`DELETE FROM retrievals WHERE created_at < ?`);
-  prune(`DELETE FROM decisions WHERE created_at < ?`);
-  prune(`DELETE FROM conflicts WHERE created_at < ?`);
-  prune(`DELETE FROM refusals WHERE created_at < ?`);
-  prune(`DELETE FROM llm_calls WHERE created_at < ?`);
-  prune(`DELETE FROM cache_events WHERE created_at < ?`);
-  prune(`DELETE FROM auth_events WHERE created_at < ?`);
-  prune(`DELETE FROM rate_limit_events WHERE created_at < ?`);
-  prune(`DELETE FROM errors WHERE created_at < ?`);
-  prune(`DELETE FROM deprecation_events WHERE created_at < ?`);
-  prune(`DELETE FROM bodies WHERE created_at < ?`);
-  prune(`DELETE FROM traces WHERE started_at < ?`);
+  for (const { table, column, ddl } of additions) {
+    const columns = db.pragma(`table_info(${table})`) as { name: string }[];
+    if (!columns.some((c) => c.name === column)) {
+      db.exec(ddl);
+    }
+  }
+}
+
+/**
+ * Prune events older than `retentionDays`, and return the rows removed per
+ * table. Idempotent; safe to call repeatedly.
+ *
+ * S324 (T-036): this is the one table list. The engine runs it from boot
+ * through TelemetryStorage.pruneOlderThan (src/telemetry/retention.ts), the
+ * operator's prune (CLI prune-old, POST /admin/telemetry/prune) runs it the
+ * same way, and the CAX21 ops script calls it directly. It used to have no
+ * caller, while the operator's prune kept its own list that left out
+ * retrievals and injections, the tables holding the user's question and the
+ * claim excerpts.
+ *
+ * Counts are rows, not bytes: SQLite keeps freed pages for reuse, so a file
+ * size reads the same after a full prune and after one that deleted nothing
+ * (noted in the operator's archive script).
+ *
+ * Children go first, by their parent's age and by their own, so a child whose
+ * parent is already gone still ages out. One transaction: a failure deletes
+ * nothing. A table an older store does not have counts as zero.
+ */
+export function pruneOldEvents(
+  db: Database.Database,
+  retentionDays: number,
+  now: Date = new Date(),
+): Record<string, number> {
+  const cutoff = new Date(now.getTime() - retentionDays * 86_400_000).toISOString();
+
+  // A6: the cutoff is bound, never interpolated. Child-first order.
+  const steps: Array<[string, string]> = [
+    [
+      'spans',
+      `DELETE FROM spans WHERE started_at < @cutoff OR trace_id IN (SELECT trace_id FROM traces WHERE started_at < @cutoff)`,
+    ],
+    // B1a: injections reference retrievals.
+    [
+      'injections',
+      `DELETE FROM injections WHERE created_at < @cutoff OR retrieval_id IN (SELECT retrieval_id FROM retrievals WHERE created_at < @cutoff)`,
+    ],
+    ['retrievals', `DELETE FROM retrievals WHERE created_at < @cutoff`],
+    ['decisions', `DELETE FROM decisions WHERE created_at < @cutoff`],
+    ['conflicts', `DELETE FROM conflicts WHERE created_at < @cutoff`],
+    ['refusals', `DELETE FROM refusals WHERE created_at < @cutoff`],
+    ['llm_calls', `DELETE FROM llm_calls WHERE created_at < @cutoff`],
+    ['cache_events', `DELETE FROM cache_events WHERE created_at < @cutoff`],
+    ['auth_events', `DELETE FROM auth_events WHERE created_at < @cutoff`],
+    ['rate_limit_events', `DELETE FROM rate_limit_events WHERE created_at < @cutoff`],
+    ['errors', `DELETE FROM errors WHERE created_at < @cutoff`],
+    ['deprecation_events', `DELETE FROM deprecation_events WHERE created_at < @cutoff`],
+    ['bodies', `DELETE FROM bodies WHERE created_at < @cutoff`],
+    ['traces', `DELETE FROM traces WHERE started_at < @cutoff`],
+  ];
+
+  const removed: Record<string, number> = {};
+  db.transaction(() => {
+    for (const [table, sql] of steps) {
+      try {
+        removed[table] = Number(db.prepare(sql).run({ cutoff }).changes ?? 0);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('no such table')) {
+          removed[table] = 0;
+          continue;
+        }
+        throw err;
+      }
+    }
+  })();
+  return removed;
+}
+
+/**
+ * PROD-02: how long a retrieval's query text may stay in the store when
+ * diagnostics capture wrote it. Fixed, not telemetryRetentionDays: an operator
+ * who keeps telemetry for 90 days keeps the rows, not the words.
+ */
+export const QUERY_TEXT_RETENTION_DAYS = 7;
+
+/**
+ * PROD-02: blank retrievals.query on rows that may no longer carry it, and
+ * return how many were blanked. With capture armed that is every row older
+ * than QUERY_TEXT_RETENTION_DAYS; with capture off it is every row, which is
+ * what clears the text the engine wrote before PROD-02 on the first sweep
+ * after the upgrade. Only the column is touched: the row, its query_sha and
+ * its candidates stay for the weight tuner until the ordinary retention
+ * removes them. A store without the table counts as zero.
+ */
+export function clearQueryText(db: Database.Database, captureArmed: boolean, now: Date = new Date()): number {
+  const cutoff = new Date(now.getTime() - QUERY_TEXT_RETENTION_DAYS * 86_400_000).toISOString();
+  try {
+    return Number(
+      db
+        .prepare(`UPDATE retrievals SET query = '' WHERE query <> '' AND (@armed = 0 OR created_at < @cutoff)`)
+        .run({ armed: captureArmed ? 1 : 0, cutoff }).changes ?? 0,
+    );
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('no such table')) return 0;
+    throw err;
+  }
 }

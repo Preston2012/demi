@@ -10,7 +10,7 @@
  *
  * Default answer prompt is concise. Caller can override via opts.answerPrompt.
  *
- * S65 Sprint 1: closes the brain #2044 TODO, `nowIso` now plumbs through
+ * S65 Sprint 1: closes what brain #2044 left open. `nowIso` now plumbs through
  * AnswerOpts to dispatch.search. Pinning the engine "now" anchor per
  * conversation eliminates wall-clock leak that would otherwise bust
  * retrieval-cache hits across iteration cycles.
@@ -31,6 +31,8 @@ import { promptSuffixForQueryType } from './router.js';
 import { routeToCell } from './query-router.js';
 import { chainForCell } from '../llm/cells.js';
 import { runProviderChainWithConfidence } from '../llm/provider-chain.js';
+import { onByDefault } from '../config/flag-defaults.js';
+import { capturedText, contentHash } from '../config/content-capture.js';
 
 export interface AnswerResult {
   /** Final answer string (self-report tag stripped if present). */
@@ -171,6 +173,46 @@ export async function answerQuery(
     cacheKey: `demiurge:answer:${queryType}:v2`,
   });
 
+  // S86 abstention gate (GO-LIVE product behavior). Below the codebase's own
+  // "no real signal" floor (0.5, the same default extractConfidence uses on
+  // failure), refuse rather than assert a likely-wrong answer. A wrong fact about
+  // the user's own memories is the cardinal trust failure; an honest decline is
+  // the correct behavior. Default OFF (flag doctrine); measured ON vs OFF on
+  // ece-brier + QA minis before any prod flip. The decline phrasing matches
+  // scorecard DECLINE_PATTERNS so it scores as an abstention, not a hallucination.
+  const gateOn = process.env.DEMIURGE_ABSTENTION_GATE === 'true';
+  const abstainThreshold = Number(process.env.DEMIURGE_ABSTAIN_THRESHOLD ?? '0.5');
+  // `<=` not `<`: the threshold names the floor, and the floor refuses. Strict
+  // `<` let the exact no-signal value through, which is reachable, since
+  // confidenceFromLinguistic lands on 0.50 for an answer carrying a refusal
+  // phrase plus vague wording. Keep this in step with `refused()` in
+  // src/benchmark/calibration/risk-coverage.ts or the curve stops predicting
+  // the gate at every boundary case.
+  // S91 audit 0.4: emit the shadow verdict the scorecard has always tried to
+  // read. `loadGateVerdicts` (benchmark/scorecard/abstention.ts:62) parses
+  // {"tag":"abstention_gate", ...} lines, and NOTHING in the tree produced one,
+  // so applyAbstention silently fell back to regex-matching the answer text and
+  // shadow mode had never actually run. The gate was unmeasurable on its own
+  // path.
+  //
+  // `wouldAbstain` is computed from the threshold WITHOUT consulting gateOn.
+  // That is the point of a shadow log: with the gate off it says what the gate
+  // would have caught, which is what makes an A/B possible before a prod flip.
+  // Emitting on both branches means a run has one line per question either way.
+  emitGateVerdict(query, chainResult.confidence, chainResult.source, abstainThreshold, gateOn, search);
+
+  if (gateOn && chainResult.confidence <= abstainThreshold) {
+    const declined: AnswerResult = {
+      answer: "I don't have enough information in memory to answer that confidently.",
+      confidence: chainResult.confidence,
+      confidenceSource: chainResult.source,
+      search,
+      model: chainResult.model,
+    };
+    if (chainResult.logprobs) declined.logprobs = chainResult.logprobs;
+    return declined;
+  }
+
   const result: AnswerResult = {
     answer: chainResult.text,
     confidence: chainResult.confidence,
@@ -180,4 +222,79 @@ export async function answerQuery(
   };
   if (chainResult.logprobs) result.logprobs = chainResult.logprobs;
   return result;
+}
+
+/**
+ * S91: one JSONL line per answered question, for the abstention shadow log.
+ *
+ * Format is dictated by the existing consumer, `loadGateVerdicts`
+ * (src/benchmark/scorecard/abstention.ts:62-81): it scans each line for the
+ * literal `{"tag":"abstention_gate"` and reads `q` and `wouldAbstain`. `q` is
+ * the question truncated to 80 characters because `matchVerdict` keys on
+ * `question.slice(0, 80)`, and S291 put it behind
+ * DEMIURGE_BENCH_CONTENT_CAPTURE: `qHash` is always written, `q` only when a
+ * bench arms the flag, because nothing erases this file.
+ *
+ * Written to stdout rather than through the pino logger on purpose: bench
+ * runners capture stdout to a file and pass that path as `--gate-log`, and the
+ * logger's level and redaction config would otherwise decide whether the
+ * measurement exists. Off unless DEMIURGE_ABSTENTION_SHADOW_LOG=true, so
+ * production stdout is unchanged.
+ */
+export function emitGateVerdict(
+  query: string,
+  confidence: number,
+  source: ConfidenceSource,
+  threshold: number,
+  gateEnabled: boolean,
+  search: SearchResult,
+): void {
+  // S108: was `!== 'true'`, so this emitter was opt-in and NEITHER HOST
+  // set it. PR #255 added topRetrievalScore to this line five days ago,
+  // for the measurement W1 is built on, and it has never once fired in
+  // production or on dogfood. Declared and inert, the same class as
+  // GOLD_EVIDENCE_LOG. Opt out with =false, deliberately.
+  if (!onByDefault(process.env.DEMIURGE_ABSTENTION_SHADOW_LOG)) return;
+  // S291 / F-007: the recording stays on, the question comes out of it.
+  //
+  // This line goes to stdout, and in the systemd deployment stdout is appended
+  // to engine.log with no rotation and no erasure reaching it, so those 80
+  // characters of the user's question were the product writing its users'
+  // words to a permanent file by default. matchVerdict in the scorecard
+  // joins on `q`, so a bench arms DEMIURGE_BENCH_CONTENT_CAPTURE and gets it;
+  // production gets the hash and the verdict, which is what the gate is for.
+  const captured = capturedText(query.slice(0, 80));
+  const line = JSON.stringify({
+    tag: 'abstention_gate',
+    qHash: contentHash(query.slice(0, 80)),
+    ...(captured === undefined ? {} : { q: captured }),
+    wouldAbstain: confidence <= threshold,
+    confidence,
+    source,
+    threshold,
+    // Whether the verdict was ACTED on, as opposed to merely recorded. Lets a
+    // shadow run and a live run be told apart in the same log.
+    enforced: gateEnabled,
+    // S107, RECORDING ONLY. F-0006 measured that the top candidate's retrieval
+    // score carries refusal signal the confidence scalar does not, and that the
+    // parameter-free rank-sum of the two beat confidence alone in 18 of 18
+    // comparisons across six arms on LOCOMO. Nothing here acts on that: the
+    // verdict above is unchanged, this line only stops discarding the number.
+    //
+    // Recording it at the gate is what makes the combination measurable on any
+    // future run of any bench without a retrieval replay, which is the exact
+    // wall F-0007 hit on BEAM.
+    //
+    // raw.candidates[0].finalScore, NOT rankedCandidates[0].score. The latter
+    // is min-max normalized so the top hit is 1.0 on every question by
+    // construction (dispatch.ts SearchResult), and a constant cannot rank
+    // anything. That is the same defect shape F-0006 found in dated_fraction.
+    //
+    // null on an empty candidate set, never 0. A missing score is no evidence,
+    // and scoring it as the worst possible value would make every thin
+    // retrieval look like a refusal candidate.
+    topRetrievalScore: search.raw.candidates.length > 0 ? search.raw.candidates[0]!.finalScore : null,
+    candidatesEvaluated: search.raw.candidates.length,
+  });
+  process.stdout.write(line + '\n');
 }

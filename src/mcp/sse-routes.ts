@@ -3,7 +3,7 @@ import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { CoreDispatch } from '../core/dispatch.js';
-import { createMcpServer } from './adapter.js';
+import { createMcpServer, mcpCredentialFor } from './adapter.js';
 import { createLogger } from '../config.js';
 
 const log = createLogger('mcp-sse');
@@ -14,6 +14,7 @@ interface ActiveSession {
   transport: SSEServerTransport;
   server: Server;
   createdAt: string;
+  owner: { userId: string; role: string; name: string };
 }
 
 export interface SseSessionManager {
@@ -44,7 +45,11 @@ export function registerSseRoutes(app: FastifyInstance, dispatch: CoreDispatch):
 
     const raw: ServerResponse = reply.raw;
     const transport = new SSEServerTransport('/messages', raw);
-    const server = createMcpServer(dispatch, req.principal?.userId ?? 'system');
+    // B5: the credential the onRequest hook resolved decides which tools this
+    // caller may use. A request that resolved no principal carries none into
+    // the bind site, which refuses every tool that requires one, instead of
+    // this route naming the system partition for it.
+    const server = createMcpServer(dispatch, req.principal?.userId ?? '', mcpCredentialFor(req.principal));
     const sessionId = transport.sessionId;
 
     transport.onclose = () => {
@@ -64,6 +69,15 @@ export function registerSseRoutes(app: FastifyInstance, dispatch: CoreDispatch):
       transport,
       server,
       createdAt: new Date().toISOString(),
+      // F29: who opened the session. The server above is bound to this
+      // caller's user and role, so only this caller may post to it.
+      owner: {
+        userId: req.principal?.userId ?? '',
+        role: mcpCredentialFor(req.principal).role,
+        // D399-1: the name is which holder of the role this is, and the
+        // server above writes it into audit details.
+        name: mcpCredentialFor(req.principal).name ?? '',
+      },
     });
 
     try {
@@ -96,6 +110,30 @@ export function registerSseRoutes(app: FastifyInstance, dispatch: CoreDispatch):
       return reply.status(404).send({
         jsonrpc: '2.0',
         error: { code: -32000, message: 'Unknown session' },
+        id: null,
+      });
+    }
+
+    // F29: a session is its creator's. The MCP server behind it was bound to
+    // the creator's user and role when the stream opened, so a request that
+    // names the session id acts as the creator whoever sends it. Before this
+    // check any authenticated credential that learned a session id (it is
+    // logged) could call tools as the session's owner, another tenant or a
+    // reviewer included.
+    const posterCredential = mcpCredentialFor(req.principal);
+    const poster = {
+      userId: req.principal?.userId ?? '',
+      role: posterCredential.role,
+      name: posterCredential.name ?? '',
+    };
+    if (
+      poster.userId !== session.owner.userId ||
+      poster.role !== session.owner.role ||
+      poster.name !== session.owner.name
+    ) {
+      return reply.status(403).send({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Session belongs to another credential' },
         id: null,
       });
     }

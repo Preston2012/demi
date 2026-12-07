@@ -17,6 +17,7 @@
 
 import type Database from 'better-sqlite3-multiple-ciphers';
 import type { IMemoryRepository } from '../repository/interface.js';
+import { notOwnerArchivedPredicate, trustedMemoryReadPredicate } from '../repository/read-eligibility.js';
 import type { ScoredCandidate } from '../schema/memory.js';
 
 const PERSONA_BOOST_SCORE = 0.6;
@@ -32,13 +33,21 @@ export async function fetchPersonaCandidates(
 
   // Step 1: cheap indexed scan for persona IDs only, no SELECT * since we'll
   // re-hydrate via repo.getByIds (which uses the canonical rowToRecord).
+  //
+  // F-020 FOLLOW-UP. This filter read `trust_class != 'rejected'`, which admits
+  // trust_class='quarantined', and step 2 hydrates through repo.getByIds whose
+  // SQL filters id, user_id and deleted_at only. So a quarantined persona
+  // memory reached the candidate pool through the one read surface the F-020
+  // regression did not enumerate. The predicate is the shared one, so this
+  // surface cannot drift from the others again.
   const idRows = db
     .prepare(
       `SELECT id FROM memories
        WHERE persona = 1
          AND user_id = ?
          AND deleted_at IS NULL
-         AND trust_class != 'rejected'
+         AND ${trustedMemoryReadPredicate()}
+         AND ${notOwnerArchivedPredicate()}
        ORDER BY confidence DESC, last_accessed DESC
        LIMIT ?`,
     )

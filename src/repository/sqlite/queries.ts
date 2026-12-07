@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3-multiple-ciphers';
+import { notOwnerArchivedPredicate, trustedMemoryReadPredicate } from '../read-eligibility.js';
 
 /**
  * Minimal statement wrapper, just the methods we use.
@@ -13,8 +14,8 @@ export interface PreparedStatement {
 export interface PreparedStatements {
   insertMemory: PreparedStatement;
   softDeleteMemory: PreparedStatement;
-  getPromotionCandidates: PreparedStatement;
   getById: PreparedStatement;
+  bySubjectHistory: PreparedStatement;
   getByIds: PreparedStatement;
   findBySourceHash: PreparedStatement;
   findSupersededBySourceHash: PreparedStatement;
@@ -22,6 +23,7 @@ export interface PreparedStatements {
   getConflicts: PreparedStatement;
   searchFTS: PreparedStatement;
   searchFTSBiTemporal: PreparedStatement;
+  searchFTSHistory: PreparedStatement;
   /** S67: bi-temporal id filter for searchVector, cacheable single prepared
    *  statement using json_each, replacing per-call dynamic IN-clause builds. */
   filterValidIds: PreparedStatement;
@@ -47,6 +49,10 @@ export interface PreparedStatements {
   incrementAccessCountBatch: PreparedStatement;
   updateLastAccessed: PreparedStatement;
   filterTrustedIds: PreparedStatement;
+  filterTrustedIdsHistory: PreparedStatement;
+  /** T-909: write-time semantic dedup anchors; the serving filters without the archive predicate. */
+  filterDedupAnchorIds: PreparedStatement;
+  filterDedupAnchorIdsCurrent: PreparedStatement;
   insertAuditEntry: PreparedStatement;
   getAuditByMemoryId: PreparedStatement;
   getLatestAuditHash: PreparedStatement;
@@ -57,6 +63,11 @@ export interface PreparedStatements {
   deleteChainHead: PreparedStatement;
   insertTombstone: PreparedStatement;
   getTombstoneHashes: PreparedStatement;
+  // B4: audited-write idempotency ledger.
+  getAuditById: PreparedStatement;
+  selectIdempotentWrite: PreparedStatement;
+  insertIdempotentWrite: PreparedStatement;
+  deleteUserIdempotency: PreparedStatement;
   countAll: PreparedStatement;
   countByTrustClass: PreparedStatement;
   countByProvenance: PreparedStatement;
@@ -97,14 +108,17 @@ export interface PreparedStatements {
   // Interference
   getColdStorage: PreparedStatement;
   setInterferenceStatus: PreparedStatement;
+  resurrectFromColdStorage: PreparedStatement;
+  ownerArchive: PreparedStatement;
+  ownerUnarchive: PreparedStatement;
+  countOwnerArchived: PreparedStatement;
+  countOwnerArchivedTrusted: PreparedStatement;
   // Constraints
   getConstraints: PreparedStatement;
   getActiveConstraints: PreparedStatement;
   insertConstraint: PreparedStatement;
   deactivateConstraint: PreparedStatement;
   // Causal
-  getCausedBy: PreparedStatement;
-  getLeadsTo: PreparedStatement;
   // Self-play
   insertSelfPlayRun: PreparedStatement;
   updateSelfPlayRun: PreparedStatement;
@@ -125,6 +139,11 @@ export interface PreparedStatements {
   countFrozen: PreparedStatement;
   countColdStorage: PreparedStatement;
   countHubs: PreparedStatement;
+  countInhibitoryTrusted: PreparedStatement;
+  countFrozenTrusted: PreparedStatement;
+  countColdStorageTrusted: PreparedStatement;
+  countHubsTrusted: PreparedStatement;
+  countAllTrusted: PreparedStatement;
 }
 
 /**
@@ -141,7 +160,7 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     insertMemory: db.prepare(`
       INSERT INTO memories (
         id, user_id, external_ref,
-        claim, subject, scope, valid_from, valid_to,
+        claim, subject, canonical_subject, scope, valid_from, valid_to,
         provenance, trust_class, confidence, source_hash,
         supersedes, conflicts_with, review_status,
         access_count, last_accessed, created_at, updated_at,
@@ -155,10 +174,11 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
         valid_at, invalid_at,
         persona,
         session_id, episode_id,
-        raw_claim, normalization
+        raw_claim, normalization,
+        origin_label, origin_uri, origin_observed_at
       ) VALUES (
         @id, @userId, @externalRef,
-        @claim, @subject, @scope, @validFrom, @validTo,
+        @claim, @subject, @canonicalSubject, @scope, @validFrom, @validTo,
         @provenance, @trustClass, @confidence, @sourceHash,
         @supersedes, @conflictsWith, @reviewStatus,
         @accessCount, @lastAccessed, @createdAt, @updatedAt,
@@ -172,7 +192,8 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
         @validAt, @invalidAt,
         @persona,
         @sessionId, @episodeId,
-        @rawClaim, @normalization
+        @rawClaim, @normalization,
+        @originLabel, @originUri, @originObservedAt
       )
     `),
 
@@ -189,6 +210,23 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
 
     getById: db.prepare(`
       SELECT * FROM memories WHERE id = @id AND user_id = @userId AND deleted_at IS NULL
+    `),
+
+    // AUDIT SURFACE, not a current read. B1 added `invalid_at IS NULL` to
+    // getBySubject because invalidated rows are history and must never reach
+    // injection. That left nothing able to answer "what happened to this
+    // subject", so the supersession eval asserted a demotion through a read
+    // that had just been taught to hide demoted rows, and reported a working
+    // engine as broken. The two surfaces are named separately now.
+    //
+    // Tenant is required and soft-deleted rows stay hidden: erasure must stay
+    // erased. Trust is NOT filtered, because a quarantined row is exactly the
+    // kind of history an audit asks about.
+    bySubjectHistory: db.prepare(`
+      SELECT * FROM memories
+      WHERE subject = @subject AND user_id = @userId AND deleted_at IS NULL
+      ORDER BY created_at DESC
+      LIMIT @limit
     `),
 
     getByIds: db.prepare(`
@@ -211,6 +249,7 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
         AND deleted_at IS NULL
         AND invalid_at IS NULL
         AND trust_class != 'rejected'
+      ORDER BY (trust_class IN ('confirmed', 'auto-approved') AND review_status != 'rejected') DESC, created_at ASC
       LIMIT 1
     `),
 
@@ -254,13 +293,38 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
       WHERE memories_fts MATCH @query
         AND m.user_id = @userId
         AND m.deleted_at IS NULL
-        AND m.trust_class != 'rejected'
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
+        AND m.invalid_at IS NULL
       ORDER BY fts_rank
       LIMIT @limit
     `),
 
     // Packet A: bi-temporal-aware FTS (Graphiti pattern, graphiti_core/edges.py)
     // Filters out facts that have been superseded (invalid_at <= query reference time)
+    // HISTORY LEG. No invalid_at clause at all, on purpose. The intent-aware
+    // exemption in retrieval/index.ts exists so a temporal or synthesis question
+    // can reach a superseded fact, and it signalled that by withholding nowIso,
+    // which selected searchFTS and its flat `invalid_at IS NULL`. So the
+    // exemption was a no-op: there was no FTS path that returned a superseded
+    // row, and Bench 1 list scored 0.0 against 96.9 because of it. Measured
+    // 2026-09-13 on a two-row store. Trust and soft delete still apply, because
+    // quarantined and erased rows are not history a reader may have.
+    searchFTSHistory: db.prepare(`
+      SELECT
+        m.*,
+        bm25(memories_fts) AS fts_rank
+      FROM memories_fts f
+      JOIN memories m ON m.rowid = f.rowid
+      WHERE memories_fts MATCH @query
+        AND m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
+      ORDER BY fts_rank
+      LIMIT @limit
+    `),
+
     searchFTSBiTemporal: db.prepare(`
       SELECT
         m.*,
@@ -270,7 +334,8 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
       WHERE memories_fts MATCH @query
         AND m.user_id = @userId
         AND m.deleted_at IS NULL
-        AND m.trust_class != 'rejected'
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
         AND (m.invalid_at IS NULL OR m.invalid_at > @nowIso)
       ORDER BY fts_rank
       LIMIT @limit
@@ -280,28 +345,85 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     // db.prepare("... id IN (?,?,?,...)") with N placeholders that varied by
     // candidate count, defeating better-sqlite3's prepare cache. The
     // json_each(@ids) form is one cacheable statement regardless of N.
+    // S95: CROSS JOIN, and the order is the point.
+    //
+    // As `id IN (SELECT value FROM json_each(@ids))` this entered through
+    // `idx_memories_user_canonical_subject (user_id=?)`, per EXPLAIN. One user
+    // owns 4869 of 4870 rows on the real store, so the planner's "selective"
+    // index walks the whole table to check thirty primary keys: a single-tenant
+    // store wearing a multi-tenant index. It measured 20.28ms inside
+    // findSimilar, 36.3pct of the entire dedup scan, second only to the vector
+    // MATCH itself.
+    //
+    // CROSS JOIN fixes the join order outright, so json_each drives and
+    // `memories` is entered by `sqlite_autoindex_memories_1 (id=?)`: 2.27ms to
+    // 0.05ms, 45x, identical rows.
+    //
+    // Do NOT "simplify" this to a plain JOIN. That was tried and measured
+    // 19.79ms, NINE TIMES WORSE than the original, because the planner still
+    // entered on user_id and scanned json_each once per row. A rewrite that
+    // reads more id-driven is not one. `tests/unit/query-plan-hot-paths.test.ts`
+    // asserts the plan and will fail if this reverts.
     filterValidIds: db.prepare(`
-      SELECT id FROM memories
-      WHERE id IN (SELECT value FROM json_each(@ids))
-        AND user_id = @userId
-        AND deleted_at IS NULL
-        AND trust_class != 'rejected'
-        AND review_status NOT IN ('rejected', 'quarantined')
-        AND (invalid_at IS NULL OR invalid_at > @nowIso)
+      SELECT m.id FROM json_each(@ids) j
+      CROSS JOIN memories m ON m.id = j.value
+      WHERE m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
+        AND (m.invalid_at IS NULL OR m.invalid_at > @nowIso)
     `),
 
-    // R29 WD-2: trust filter without the bi-temporal predicate, for the
-    // vector legs when no `now` is supplied. Rejected/quarantined rows are
-    // kept in the table for audit but must never reach a read surface
-    // (F-D2-1). searchVector previously skipped filtering entirely when
-    // nowIso was absent, leaking rejected rows.
+    // T-909 (Codex P2 on PR 417 at 65a9351): write-time semantic dedup anchors.
+    // The serving filters (filterValidIds, filterTrustedIds) drop owner-archived
+    // rows, and the global dedup path read through them, so a paraphrase of an
+    // archived claim was stored as a new live row: the archive undone by a re-add.
+    // Dedup keeps seeing archived rows (READ-PATHS.md, Decisions), exactly as the
+    // subject-scoped path (findSimilarBySubject) always did; every other predicate
+    // matches the serving filter it mirrors.
+    filterDedupAnchorIds: db.prepare(`
+      SELECT m.id FROM json_each(@ids) j
+      CROSS JOIN memories m ON m.id = j.value
+      WHERE m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND (m.invalid_at IS NULL OR m.invalid_at > @nowIso)
+    `),
+
+    filterDedupAnchorIdsCurrent: db.prepare(`
+      SELECT m.id FROM json_each(@ids) j
+      CROSS JOIN memories m ON m.id = j.value
+      WHERE m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND m.invalid_at IS NULL
+    `),
+
+    // B1: current-read filter for vector legs when no reference time is supplied.
+    // Rejected, quarantined, and already-invalidated rows are audit history, not live candidates.
+    // S95: same rewrite as filterValidIds above, same reason. This statement had
+    // the identical shape and therefore the identical planner defect; fixing one
+    // and leaving the other is how half a bug survives.
+    // HISTORY LEG for the vector path, same reason as searchFTSHistory above.
+    // Both retrieval legs had the identical shape, and fixing one and leaving
+    // the other is how half a bug survives.
+    filterTrustedIdsHistory: db.prepare(`
+      SELECT m.id FROM json_each(@ids) j
+      CROSS JOIN memories m ON m.id = j.value
+      WHERE m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
+    `),
+
     filterTrustedIds: db.prepare(`
-      SELECT id FROM memories
-      WHERE id IN (SELECT value FROM json_each(@ids))
-        AND user_id = @userId
-        AND deleted_at IS NULL
-        AND trust_class != 'rejected'
-        AND review_status NOT IN ('rejected', 'quarantined')
+      SELECT m.id FROM json_each(@ids) j
+      CROSS JOIN memories m ON m.id = j.value
+      WHERE m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
+        AND m.invalid_at IS NULL
     `),
 
     // --- Review queue ---
@@ -328,18 +450,6 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     flagForSpotCheck: db.prepare(`
       INSERT OR IGNORE INTO spot_checks (memory_id, flagged_at)
       VALUES (@memoryId, @flaggedAt)
-    `),
-
-    getPromotionCandidates: db.prepare(`
-      SELECT * FROM memories
-      WHERE permanence_status = 'provisional'
-        AND access_count >= @minAccessCount
-        AND created_at <= @cutoffDate
-        AND trust_class IN ('confirmed', 'auto-approved')
-        AND user_id = @userId
-        AND deleted_at IS NULL
-      ORDER BY access_count DESC
-      LIMIT @limit
     `),
 
     // --- Metadata fast path ---
@@ -417,6 +527,28 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
       WHERE deleted_through_hash IS NOT NULL
     `),
 
+    // B4: read back the audit row a replayed idempotent write produced, so a
+    // retry returns the entry that was actually written rather than a
+    // reconstruction of it.
+    getAuditById: db.prepare(`
+      SELECT id, user_id, memory_id, action, details, previous_hash, hash, timestamp
+      FROM audit_log WHERE id = @id
+    `),
+
+    // B4: the idempotency ledger. Both statements run inside the envelope's
+    // IMMEDIATE transaction, so the lookup and the write that follows it cannot
+    // be split by a concurrent writer.
+    selectIdempotentWrite: db.prepare(`
+      SELECT memory_id AS memoryId, audit_id AS auditId
+      FROM write_idempotency
+      WHERE user_id = @userId AND idempotency_key = @idempotencyKey
+    `),
+    insertIdempotentWrite: db.prepare(`
+      INSERT INTO write_idempotency (user_id, idempotency_key, memory_id, audit_id, created_at)
+      VALUES (@userId, @idempotencyKey, @memoryId, @auditId, @createdAt)
+    `),
+    deleteUserIdempotency: db.prepare(`DELETE FROM write_idempotency WHERE user_id = @userId`),
+
     // --- Stats (per-user, Packet 0) ---
 
     countAll: db.prepare(`
@@ -467,8 +599,15 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
       ORDER BY created_at DESC LIMIT 1
     `),
 
+    // The breaker asks when this tenant last WROTE. updated_at deliberately
+    // carries the claim's valid_from, because freshness scoring reads it, so a
+    // tenant seeding history reads as inactive for as long as the history is
+    // old: every LOCOMO import, every dogfood import and every seeded benchmark
+    // would lock itself out the moment it started. created_at is the write
+    // clock and is set to now on insert, so it is the column that answers the
+    // question the breaker is actually asking.
     lastActivity: db.prepare(`
-      SELECT MAX(updated_at) AS last FROM memories WHERE user_id = @userId
+      SELECT MAX(created_at) AS last FROM memories WHERE user_id = @userId
     `),
 
     // --- Export (cursor-based for AsyncIterable) ---
@@ -532,21 +671,68 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     `),
 
     // --- Tags ---
-    getMemoryTags: db.prepare(`SELECT tag FROM memory_tags WHERE memory_id = @memoryId ORDER BY tag`),
-    deleteMemoryTags: db.prepare(`DELETE FROM memory_tags WHERE memory_id = @memoryId`),
-    insertMemoryTag: db.prepare(`INSERT OR IGNORE INTO memory_tags (memory_id, tag) VALUES (@memoryId, @tag)`),
+    getMemoryTags: db.prepare(`
+      SELECT mt.tag FROM memory_tags mt
+      JOIN memories m ON m.id = mt.memory_id
+      WHERE mt.memory_id = @memoryId
+        AND m.user_id = @userId
+        AND m.deleted_at IS NULL
+      ORDER BY mt.tag
+    `),
+    deleteMemoryTags: db.prepare(`
+      DELETE FROM memory_tags
+      WHERE memory_id = @memoryId
+        AND EXISTS (
+          SELECT 1 FROM memories m
+          WHERE m.id = @memoryId
+            AND m.user_id = @userId
+            AND m.deleted_at IS NULL
+        )
+    `),
+    insertMemoryTag: db.prepare(`
+      INSERT OR IGNORE INTO memory_tags (memory_id, tag)
+      SELECT @memoryId, @tag
+      WHERE EXISTS (
+        SELECT 1 FROM memories m
+        WHERE m.id = @memoryId
+          AND m.user_id = @userId
+          AND m.deleted_at IS NULL
+      )
+    `),
+    // PH-02 Wall (F28): both tag reads are served (searchByTag through MCP
+    // memory_search_tag) and neither is a review view, so both carry the trust
+    // predicate. A tag held only by quarantined or rejected rows is not listed:
+    // the tag text is caller-supplied content like a subject is.
     searchByTag: db.prepare(`
       SELECT m.* FROM memory_tags mt JOIN memories m ON m.id = mt.memory_id
-      WHERE mt.tag = @tag AND m.deleted_at IS NULL ORDER BY m.access_count DESC LIMIT @limit
+      WHERE mt.tag = @tag
+        AND m.user_id = @userId
+        AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
+      ORDER BY m.access_count DESC LIMIT @limit
     `),
     getAllTags: db.prepare(`
       SELECT mt.tag, COUNT(*) AS count FROM memory_tags mt
-      JOIN memories m ON m.id = mt.memory_id WHERE m.deleted_at IS NULL
+      JOIN memories m ON m.id = mt.memory_id
+      WHERE m.user_id = @userId AND m.deleted_at IS NULL
+        AND ${trustedMemoryReadPredicate('m')}
+        AND ${notOwnerArchivedPredicate('m')}
       GROUP BY mt.tag ORDER BY count DESC
     `),
 
     // --- Hubs ---
-    getHubs: db.prepare(`SELECT * FROM memory_hubs ORDER BY access_count DESC LIMIT @limit`),
+    getHubs: db.prepare(`
+      SELECT h.* FROM memory_hubs h
+      WHERE EXISTS (
+        SELECT 1 FROM hub_links hl
+        JOIN memories m ON m.id = hl.memory_id
+        WHERE hl.hub_id = h.id
+          AND m.user_id = @userId
+          AND m.deleted_at IS NULL AND ${notOwnerArchivedPredicate('m')}
+      )
+      ORDER BY h.access_count DESC LIMIT @limit
+    `),
     getHubById: db.prepare(`SELECT * FROM memory_hubs WHERE id = @id`),
     // S67: batched hub-by-ids, single round-trip. Mirrors getByIds JSON IN-clause pattern.
     getHubsByIds: db.prepare(`
@@ -570,7 +756,10 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     `),
     getHubMembers: db.prepare(`
       SELECT m.* FROM hub_links hl JOIN memories m ON m.id = hl.memory_id
-      WHERE hl.hub_id = @hubId AND m.deleted_at IS NULL ORDER BY m.access_count DESC LIMIT @limit
+      WHERE hl.hub_id = @hubId
+        AND m.user_id = @userId
+        AND m.deleted_at IS NULL AND ${notOwnerArchivedPredicate('m')}
+      ORDER BY m.access_count DESC LIMIT @limit
     `),
     incrementHubAccess: db.prepare(`UPDATE memory_hubs SET access_count = access_count + 1 WHERE id = @id`),
 
@@ -579,22 +768,72 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
       INSERT INTO memory_versions (id, memory_id, claim, changed_at, reason)
       VALUES (@id, @memoryId, @claim, @changedAt, @reason)
     `),
-    getVersionHistory: db.prepare(`SELECT * FROM memory_versions WHERE memory_id = @memoryId ORDER BY changed_at ASC`),
+    getVersionHistory: db.prepare(`
+      SELECT mv.* FROM memory_versions mv
+      WHERE mv.memory_id = @memoryId
+        AND EXISTS (
+          SELECT 1 FROM memories m
+          WHERE m.id = mv.memory_id AND m.user_id = @userId
+        )
+      ORDER BY mv.changed_at ASC
+    `),
 
     // --- Inhibitory ---
+    // S91 audit 1.3: was `WHERE is_inhibitory = 1 AND deleted_at IS NULL` with
+    // no user_id and no LIMIT, and getActiveInhibitions calls it on EVERY
+    // retrieval. Two defects in one statement. (1) applyInhibition matches on
+    // subject alone, so one tenant's inhibitory memory suppressed another
+    // tenant's candidates: a cross-tenant integrity break, and a silent one,
+    // because a suppressed result looks the same as an absent one. (2) it
+    // fully hydrated every inhibitory row in the database on every query, so
+    // the cost grew with total inhibition count across all users.
+    //
+    // PH-02 Wall (F28): a third defect in the same statement. It had no trust
+    // predicate, and a row returned here does not only get read, it ACTS:
+    // retrieval applies every one of them, so a quarantined or rejected
+    // inhibitory row removed approved facts on its target subject from the
+    // result, and a write that lands in quarantine (source import, or low
+    // confidence) can carry isInhibitory. The predicate sits before ORDER and
+    // LIMIT so unapproved rows cannot crowd approved ones out of the scan cap.
     getInhibitoryMemories: db.prepare(
-      `SELECT * FROM memories WHERE is_inhibitory = 1 AND deleted_at IS NULL ORDER BY created_at DESC`,
+      `SELECT * FROM memories WHERE is_inhibitory = 1 AND user_id = @userId AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()} ORDER BY created_at DESC LIMIT @limit`,
     ),
     getInhibitoryBySubject: db.prepare(`
-      SELECT * FROM memories WHERE is_inhibitory = 1 AND inhibition_target = @subject AND deleted_at IS NULL ORDER BY confidence DESC
+      SELECT * FROM memories WHERE is_inhibitory = 1 AND user_id = @userId AND inhibition_target = @subject AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()} ORDER BY confidence DESC LIMIT @limit
     `),
 
     // --- Interference ---
+    // PH-02 Wall (F28): served through MCP memory_cold_storage, not a review
+    // view. An unapproved row is reviewed through getPendingReview, which does
+    // not look at interference_status, so nothing is hidden from review here.
     getColdStorage: db.prepare(
-      `SELECT * FROM memories WHERE interference_status = 'cold' AND deleted_at IS NULL ORDER BY last_accessed ASC LIMIT @limit`,
+      `SELECT * FROM memories WHERE interference_status = 'cold' AND user_id = @userId AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} ORDER BY last_accessed ASC LIMIT @limit`,
     ),
+    // The only unscoped WRITE to memories that had a live caller. Its
+    // neighbour resurrectFromColdStorage carries the predicate and this did
+    // not, which is the shape that hides one: the pair reads as symmetric.
     setInterferenceStatus: db.prepare(
-      `UPDATE memories SET interference_status = @status, updated_at = @now WHERE id = @id AND deleted_at IS NULL`,
+      `UPDATE memories SET interference_status = @status, updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL AND storage_tier != 'archive'`,
+    ),
+    // T-909: the owner archive. Both statements carry the exact state they move
+    // from, so a second archive, an unarchive of a row that is not archived and
+    // an archive of an automatic cold row change nothing, and the caller reads
+    // the change count. Neither touches trust_class, is_frozen or any other
+    // column, which is what makes the inverse exact.
+    ownerArchive: db.prepare(
+      `UPDATE memories SET storage_tier = 'archive', interference_status = 'archived', updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL AND storage_tier = 'active' AND interference_status = 'active'`,
+    ),
+    ownerUnarchive: db.prepare(
+      `UPDATE memories SET storage_tier = 'active', interference_status = 'active', updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL AND storage_tier = 'archive' AND interference_status = 'archived'`,
+    ),
+    countOwnerArchived: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND storage_tier = 'archive' AND deleted_at IS NULL`,
+    ),
+    countOwnerArchivedTrusted: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND storage_tier = 'archive' AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()}`,
+    ),
+    resurrectFromColdStorage: db.prepare(
+      `UPDATE memories SET interference_status = 'active', updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL AND interference_status = 'cold' AND storage_tier != 'archive'`,
     ),
 
     // --- Constraints ---
@@ -607,8 +846,11 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     deactivateConstraint: db.prepare(`UPDATE memory_constraints SET is_active = 0 WHERE id = @id`),
 
     // --- Causal ---
-    getCausedBy: db.prepare(`SELECT * FROM memories WHERE id = @id AND deleted_at IS NULL`),
-    getLeadsTo: db.prepare(`SELECT * FROM memories WHERE id = @id AND deleted_at IS NULL`),
+    // getCausedBy and getLeadsTo were here. Byte-identical statements with no
+    // caller anywhere in the tree, prepared once each on every repository
+    // initialise, which is the whole of why the debt file's top row read 850.
+    // The number that was being used to rank this work by severity was mostly
+    // two dead prepares. getCausalChain walks getById and never touched them.
 
     // --- Self-play ---
     insertSelfPlayRun: db.prepare(`
@@ -627,38 +869,75 @@ export function prepareStatements(db: Database.Database): PreparedStatements {
     getLatestSelfPlayRun: db.prepare(`SELECT * FROM self_play_runs ORDER BY started_at DESC LIMIT 1`),
 
     // --- Freeze ---
+    // PH-02 Wall (F28): no caller in src today. It is on the repository
+    // interface, so it is gated before the first caller arrives, not after.
     getFrozenMemories: db.prepare(
-      `SELECT * FROM memories WHERE is_frozen = 1 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT @limit`,
+      `SELECT * FROM memories WHERE is_frozen = 1 AND user_id = @userId AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} ORDER BY updated_at DESC LIMIT @limit`,
     ),
     freezeMemory: db.prepare(
-      `UPDATE memories SET is_frozen = 1, updated_at = @now WHERE id = @id AND deleted_at IS NULL`,
+      `UPDATE memories SET is_frozen = 1, updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL`,
     ),
     unfreezeMemory: db.prepare(
-      `UPDATE memories SET is_frozen = 0, updated_at = @now WHERE id = @id AND deleted_at IS NULL`,
+      `UPDATE memories SET is_frozen = 0, updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL`,
     ),
 
     // --- Correction ---
     incrementCorrectionCount: db.prepare(
-      `UPDATE memories SET correction_count = correction_count + 1, updated_at = @now WHERE id = @id AND deleted_at IS NULL`,
+      `UPDATE memories SET correction_count = correction_count + 1, updated_at = @now WHERE id = @id AND user_id = @userId AND deleted_at IS NULL`,
     ),
 
     // --- Meta-memory ---
+    // PH-02 Wall (F28): the three statements that return TEXT (a subject or a
+    // claim) carry the trust predicate. topSubjects feeds the header the
+    // injector writes before every context block, so without it the subject of
+    // rows nobody approved was put in front of the model once they outnumbered
+    // approved subjects; all three are returned by MCP memory_meta. The four
+    // counts below (inhibitory, frozen, cold, hubs) come in two forms: the
+    // whole-store statements feed the operator getStats beside the
+    // per-trust-class breakdown, and the Trusted statements feed the injected
+    // header, where a quarantined inhibitory row must not read as an active
+    // inhibition (D398-1).
     topSubjects: db.prepare(
-      `SELECT subject, COUNT(*) AS count FROM memories WHERE deleted_at IS NULL GROUP BY subject ORDER BY count DESC LIMIT 10`,
+      `SELECT subject, COUNT(*) AS count FROM memories WHERE user_id = @userId AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()} GROUP BY subject ORDER BY count DESC LIMIT 10`,
     ),
     stalestMemories: db.prepare(
-      `SELECT id, claim, last_accessed FROM memories WHERE deleted_at IS NULL AND is_frozen = 0 ORDER BY last_accessed ASC LIMIT 10`,
+      `SELECT id, claim, last_accessed FROM memories WHERE user_id = @userId AND deleted_at IS NULL AND is_frozen = 0 AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()} ORDER BY last_accessed ASC LIMIT 10`,
     ),
     mostAccessedMemories: db.prepare(
-      `SELECT id, claim, access_count FROM memories WHERE deleted_at IS NULL ORDER BY access_count DESC LIMIT 10`,
+      `SELECT id, claim, access_count FROM memories WHERE user_id = @userId AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()} ORDER BY access_count DESC LIMIT 10`,
     ),
     countInhibitory: db.prepare(
-      `SELECT COUNT(*) AS count FROM memories WHERE is_inhibitory = 1 AND deleted_at IS NULL`,
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND is_inhibitory = 1 AND deleted_at IS NULL`,
     ),
-    countFrozen: db.prepare(`SELECT COUNT(*) AS count FROM memories WHERE is_frozen = 1 AND deleted_at IS NULL`),
+    countFrozen: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND is_frozen = 1 AND deleted_at IS NULL`,
+    ),
     countColdStorage: db.prepare(
-      `SELECT COUNT(*) AS count FROM memories WHERE interference_status = 'cold' AND deleted_at IS NULL`,
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND interference_status = 'cold' AND deleted_at IS NULL`,
     ),
-    countHubs: db.prepare(`SELECT COUNT(*) AS count FROM memory_hubs`),
+    countHubs: db.prepare(`
+      SELECT COUNT(DISTINCT hl.hub_id) AS count
+      FROM hub_links hl
+      JOIN memories m ON m.id = hl.memory_id
+      WHERE m.user_id = @userId AND m.deleted_at IS NULL
+    `),
+    countAllTrusted: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()}`,
+    ),
+    countInhibitoryTrusted: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND is_inhibitory = 1 AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()}`,
+    ),
+    countFrozenTrusted: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND is_frozen = 1 AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()}`,
+    ),
+    countColdStorageTrusted: db.prepare(
+      `SELECT COUNT(*) AS count FROM memories WHERE user_id = @userId AND interference_status = 'cold' AND deleted_at IS NULL AND ${trustedMemoryReadPredicate()} AND ${notOwnerArchivedPredicate()}`,
+    ),
+    countHubsTrusted: db.prepare(`
+      SELECT COUNT(DISTINCT hl.hub_id) AS count
+      FROM hub_links hl
+      JOIN memories m ON m.id = hl.memory_id
+      WHERE m.user_id = @userId AND m.deleted_at IS NULL AND ${trustedMemoryReadPredicate('m')} AND ${notOwnerArchivedPredicate('m')}
+    `),
   };
 }

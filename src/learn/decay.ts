@@ -4,8 +4,7 @@ import { createLogger } from '../config.js';
 const logger = createLogger('decay');
 
 export interface DecayTracker {
-  recordAccess(memoryId: string): Promise<void>;
-  recordAccessBatch(memoryIds: string[], userId?: string): Promise<void>;
+  recordAccessBatch(memoryIds: string[], userId: string): Promise<void>;
   computeFreshnessScore(lastAccessed: string, accessCount: number): number;
 }
 
@@ -28,16 +27,12 @@ export function createDecayTracker(repo: IMemoryRepository, config: Partial<Deca
   const cfg = { ...DEFAULT_DECAY_CONFIG, ...config };
 
   return {
-    async recordAccess(memoryId: string): Promise<void> {
-      await repo.incrementAccessCount(memoryId);
-      logger.debug(`Access recorded: ${memoryId}`);
-    },
-
-    async recordAccessBatch(memoryIds: string[], userId: string = 'system'): Promise<void> {
+    async recordAccessBatch(memoryIds: string[], userId: string): Promise<void> {
       // S67: single-SQL batch. Was Promise.all of N awaited individual
       // UPDATEs, fired after every retrieval (~65 candidates per query).
-      // userId defaults to 'system' (Packet-0 default) but plumbing through
-      // is supported once dispatch threads it.
+      // S291: the userId default was 'system' and dispatch never threaded one,
+      // so this wrote every tenant's access counts into the system partition.
+      // Dispatch threads it now and the default is gone.
       await repo.incrementAccessCountBatch(memoryIds, userId);
       logger.debug(`Batch access recorded: ${memoryIds.length} memories`);
     },

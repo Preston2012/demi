@@ -10,6 +10,7 @@
  * Flag: REEXTRACT_ENABLED=true (default: false)
  */
 
+import { loggableQuery } from '../config/content-capture.js';
 import { createLogger } from '../config.js';
 import type { StoneStore, ConversationMessage } from '../stone/index.js';
 
@@ -149,7 +150,7 @@ export async function executeReextraction(
 
   const requests = prepareReextractions(store, query, maxConversations);
   if (requests.length === 0) {
-    log.info({ query: query.substring(0, 80) }, 'Re-extraction: no relevant STONE conversations');
+    log.info(loggableQuery(query), 'Re-extraction: no relevant STONE conversations');
     return [];
   }
 
@@ -160,13 +161,13 @@ export async function executeReextraction(
       const extracted = parseExtractionResponse(response);
       results.push(...extracted);
     } catch (err) {
-      log.warn({ err, query: query.substring(0, 80) }, 'Re-extraction LLM call failed, continuing');
+      log.warn({ err, ...loggableQuery(query) }, 'Re-extraction LLM call failed, continuing');
     }
   }
 
   log.info(
     {
-      query: query.substring(0, 80),
+      ...loggableQuery(query),
       requestCount: requests.length,
       extractedCount: results.length,
     },
@@ -193,7 +194,7 @@ function prepareReextractions(stone: StoneStore, query: string, maxConversations
 
   log.info(
     {
-      query: query.substring(0, 80),
+      ...loggableQuery(query),
       conversationsFound: convIds.length,
       requestsPrepared: requests.length,
     },

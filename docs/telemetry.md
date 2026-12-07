@@ -73,8 +73,9 @@ Subcommands wired in
 - `show-errors`, recent error events grouped by kind
 - `show-cache-rates`, hit/miss ratios per cache layer
 - `show-rate-limits`, recent 429s and rate-limited users
-- `prune-old [--days N]`, drop telemetry older than N days (default
-  30)
+- `prune-old --days N`, drop telemetry older than N days, the same prune
+  the engine runs on its own (see Retention), with rows removed per table
+- `export --out PATH`, copy the live store under the store key (see Retention)
 - `verify-encryption`, sanity-check that the AMB's encryption is
   active (read-only probe)
 - `verify-audit-chain`, verify the AMB hash chain for tamper detection
@@ -104,16 +105,31 @@ returns 403.
 ## Prometheus metrics
 
 `GET /metrics` exposes counters and histograms in Prometheus
-exposition format. By default the endpoint is open (it is meant to be
-scraped by an internal Prometheus). To require auth (recommended if
-the metrics endpoint is reachable from anywhere untrusted):
+exposition format.
+
+**It requires authentication by default, and it always did.** This page used to
+say the endpoint was open by default. It never was: the global `onRequest` auth
+hook answers 401 before the route runs, so the flag that was supposed to make it
+public had no effect in either position. Verified on production: `/metrics` with
+the API key returns 200, without it 401.
+
+Authentication here means the same credential as the rest of the API, the
+`DEMIURGE_API_KEY` or a client token. It is NOT the `ADMIN_TOKEN` gate that
+`/admin/*` uses. Admin-scoping this route is not currently possible, because the
+global hook in front of it does not accept the admin token, so demanding both
+would make the endpoint unreachable rather than tighter.
+
+To let an internal Prometheus scrape it without a credential, opt out
+explicitly:
 
 ```
-PROMETHEUS_REQUIRE_AUTH=true
+PROMETHEUS_REQUIRE_AUTH=false
 ```
 
-When auth is required, the endpoint enforces the same
-`ADMIN_TOKEN` gate as the rest of `/admin/*`.
+That exempts `/metrics` and nothing else. `/admin/*`, `/api/v1/*` and every
+other path still authenticate, and a path that merely begins with `/metrics`
+is not exempt. All four of those statements are asserted in
+`tests/integration/metrics-auth.test.ts`.
 
 ## Rate limiting
 
@@ -177,12 +193,32 @@ instead of dispatched.
 
 ## Retention
 
-Default 30 days. Override via the CLI for ad-hoc cleanup
-(`demiurge telemetry prune-old --days 14`) or the REST endpoint
-(`POST /admin/telemetry/prune` with `{ "days": 14 }`).
+The engine applies it itself (S324). At boot and every 24 hours after, it
+deletes telemetry older than `TELEMETRY_RETENTION_DAYS` (default 7) from
+every table, children first, in one transaction, on the store's own handle
+(which zeroes freed content as it frees it), and logs
+`Telemetry retention sweep` with the rows removed per table, zeros included.
+Rows, not bytes: SQLite keeps freed pages for reuse, so the file does not
+shrink and its size is no measure of whether the prune ran. No external job
+is needed, and none should prune the store.
 
-For automatic pruning, schedule the CLI via cron / systemd timer with
-your operator's preferred retention.
+For an ad-hoc prune, the CLI (`demiurge telemetry prune-old --days 14`) and
+the REST endpoint (`POST /admin/telemetry/prune` with `{ "days": 14 }`) run
+the same prune and return the same per-table counts.
+
+To archive the store before rows age out, ask the engine for a copy:
+
+```bash
+demiurge telemetry export --out /path/telemetry-export.db
+# in the Docker deployment:
+docker exec demiurge node dist/cli/index.js telemetry export --out /tmp/telemetry-export.db
+```
+
+It writes a `VACUUM INTO` copy of the live store under the store key, reads
+it back (no plaintext header, a keyless open fails, `quick_check` passes),
+sets it to 0600, and prints JSON with the source path, the copy, and rows per
+table. It refuses, and leaves no file, with no store key (the copy would be
+plaintext), with telemetry off, with a missing store, or when `--out` exists.
 
 ## Overhead
 
@@ -207,5 +243,5 @@ disclosure to anyone with read access to the file.
 ## Disabling
 
 Set `TELEMETRY_ENABLED=false` (or unset) and restart. Existing
-`telemetry.db` is left alone (the engine simply stops writing to it).
+`telemetry.db` stays where it is (the engine simply stops writing to it).
 Delete the file manually if you want to reclaim disk.

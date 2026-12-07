@@ -13,6 +13,7 @@ import { SqliteMemoryRepository } from '../repository/sqlite/index.js';
 import { createCoreDispatch } from '../core/dispatch.js';
 import { callLLM } from '../llm/client.js';
 import type { BeamConversation, BeamResult, BeamReport, BeamExtractedFactsCache } from './beam-types.js';
+import { BENCH_PRINCIPAL } from './principal.js';
 
 export interface BeamConfig {
   maxRules: number;
@@ -183,7 +184,7 @@ export async function runBeam(
       const totalStart = performance.now();
       try {
         const retrievalStart = performance.now();
-        const searchResult = await dispatch.search(q.question, benchConfig.maxRules);
+        const searchResult = await dispatch.search(q.question, benchConfig.maxRules, undefined, BENCH_PRINCIPAL);
         const retrievalTimeMs = performance.now() - retrievalStart;
 
         const hypothesis = await benchConfig.answerFn(searchResult.contextText, q.question);

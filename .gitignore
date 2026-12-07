@@ -5,7 +5,7 @@ node_modules/
 dist/
 
 # Data (blanket-ignore everything directly under data/, then re-include
-# the W4 Track A eval directory but keep its JSONL outputs ignored -
+# the W4 Track A eval directory but keep its JSONL outputs ignored,
 # those land in a follow-up PR after the prep scripts run on a host
 # with network + corpus access). See WEDGE_4_TRACK_A_PACKET.md.
 data/*
@@ -98,11 +98,26 @@ s40-sanity/
 # S78 scorecard: derived classifier cache (regenerable from query-classifier.ts)
 src/benchmark/scorecard/.cache/
 
+# S86: local brain-data fixtures for the profiling/scale scripts (regenerable, keep out of the public mirror)
+scripts/brain_facts.jsonl
+scripts/real_convo.txt
+
+# Compiled Python bytecode. A .pyc for scripts/finding.py was committed by a
+# git add -A in PR 233, the commit that vendored the first Python script into
+# this repo. It is a build artifact of whichever interpreter last ran the
+# script, so it changes on its own, shows as a dirty tree nobody caused, and
+# would be released as if it were source.
+__pycache__/
+*.pyc
+
 # .env matches exactly one filename. A prefixed or suffixed variant walks past
-# it. Applied by fleet-adopt.sh; edit there, not here.
+# it.
 .env.*
 *.env
 *.key
 *.pem
 *credential*
 *secret*
+
+# B6: claim spans mined from a real store for labelling. Never committed.
+scripts/research/*.candidates.json

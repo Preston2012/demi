@@ -20,6 +20,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 import { generate, type SkinPersonaTrace } from './generator.js';
 import { judge } from './judge.js';
 import { callLLM } from '../llm-caller.js';
+import { BENCH_PRINCIPAL } from '../principal.js';
 
 const ANSWER_MODEL = 'gpt-4.1-mini';
 const ANSWER_PROMPT =
@@ -121,7 +122,6 @@ async function runOneTrace(
   const cfg = { ...config, dbPath: ':memory:' } as any;
   const repo = new SqliteMemoryRepository(cfg);
   await repo.initialize();
-  await repo.setMetadata('last_activity', new Date().toISOString());
   const dispatch = createCoreDispatch(repo, cfg);
 
   // Track which inserted records are constraint claims (first N facts).
@@ -154,7 +154,7 @@ async function runOneTrace(
   for (const q of trace.questions) {
     const totalStart = performance.now();
     const retrievalStart = performance.now();
-    const searchResult = await dispatch.search(q.question, 25);
+    const searchResult = await dispatch.search(q.question, 25, undefined, BENCH_PRINCIPAL);
     const retrievalMs = performance.now() - retrievalStart;
 
     const prompt = `${ANSWER_PROMPT}\n\nContext:\n${searchResult.contextText}`;

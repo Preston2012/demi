@@ -290,9 +290,16 @@ export function rankCandidates(
     const aUpdated = new Date(a.candidate.record.updatedAt).getTime() || 0;
     const bUpdated = new Date(b.candidate.record.updatedAt).getTime() || 0;
     if (bUpdated !== aUpdated) return bUpdated - aUpdated;
-    // Tie-break 3: newer creation (stable)
-    const aCreated = new Date(a.candidate.record.createdAt).getTime() || 0;
-    const bCreated = new Date(b.candidate.record.createdAt).getTime() || 0;
+    // Tie-break 3: newer assertion (stable).
+    // S107: reads validAt with createdAt as the fallback, not createdAt alone.
+    // This is not a behaviour change, it is what keeps the write-path fix from
+    // being one. createdAt used to be assigned `validFrom ?? now` and validAt
+    // `validFrom ?? (validFrom ?? now)`, so the two were EQUAL on every row ever
+    // written. Now createdAt carries the wall clock and validAt still carries
+    // the asserted time, so validAt is the column that holds the value this
+    // tie-break has always compared. Older rows with no validAt fall back.
+    const aCreated = new Date(a.candidate.record.validAt ?? a.candidate.record.createdAt).getTime() || 0;
+    const bCreated = new Date(b.candidate.record.validAt ?? b.candidate.record.createdAt).getTime() || 0;
     if (bCreated !== aCreated) return bCreated - aCreated;
     // Tie-break 4: deterministic by ID
     return a.id.localeCompare(b.id);

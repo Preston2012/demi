@@ -226,6 +226,7 @@ export async function encode(text: string): Promise<number[]> {
       if (cached) {
         recordLlmCall({
           provider: 'bge-onnx',
+          cost_usd: 0,
           model: 'bge-small-en-v1.5',
           latency_ms: Date.now() - embedStart,
           cache_hit: true,
@@ -259,6 +260,7 @@ export async function encode(text: string): Promise<number[]> {
           setCache(text, sentenceVec);
           recordLlmCall({
             provider: 'bge-onnx',
+            cost_usd: 0,
             model: 'bge-small-en-v1.5',
             latency_ms: Date.now() - embedStart,
             cache_hit: false,
@@ -309,6 +311,7 @@ export async function encode(text: string): Promise<number[]> {
         setCache(text, result);
         recordLlmCall({
           provider: 'bge-onnx',
+          cost_usd: 0,
           model: 'bge-small-en-v1.5',
           latency_ms: Date.now() - embedStart,
           cache_hit: false,
@@ -318,6 +321,7 @@ export async function encode(text: string): Promise<number[]> {
       } catch (err) {
         recordLlmCall({
           provider: 'bge-onnx',
+          cost_usd: 0,
           model: 'bge-small-en-v1.5',
           latency_ms: Date.now() - embedStart,
           cache_hit: false,

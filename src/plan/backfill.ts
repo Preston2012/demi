@@ -39,6 +39,7 @@ export interface BackfillStats {
 
 interface MemoryRow {
   id: string;
+  user_id: string;
   claim: string;
   subject: string;
   valid_from: string | null;
@@ -68,13 +69,21 @@ export async function backfillTriples(repo: IMemoryRepository, opts: BackfillOpt
     throw new Error('backfillTriples requires a repository that exposes getDb() (Sqlite impl).');
   }
 
-  const totalRow = db.prepare(`SELECT COUNT(*) AS n FROM memories WHERE deleted_at IS NULL`).all()[0] as {
+  // These two statements cross tenants on purpose: this is a one-shot admin
+  // sweep that has to see every row. They sat on the debt list, which is the
+  // list of statements that reach memories with no tenant predicate BY
+  // ACCIDENT, and being on it made a deliberate system read indistinguishable
+  // from a leak. The marker says which one this is, and says it at the
+  // statement rather than in a file somewhere else.
+  const totalRow = db
+    .prepare(`/* system-scope */ SELECT COUNT(*) AS n FROM memories WHERE deleted_at IS NULL`)
+    .all()[0] as {
     n: number;
   };
   const total = totalRow.n;
 
   const selectStmt = db.prepare(
-    `SELECT id, claim, subject, valid_from, valid_to, confidence, conflicts_with
+    `/* system-scope */ SELECT id, user_id, claim, subject, valid_from, valid_to, confidence, conflicts_with
        FROM memories
        WHERE deleted_at IS NULL
        ORDER BY created_at ASC`,
@@ -92,7 +101,10 @@ export async function backfillTriples(repo: IMemoryRepository, opts: BackfillOpt
 
   for (const raw of selectStmt.all() as MemoryRow[]) {
     stats.scanned += 1;
-    const existing = await repo.hasTriplesForAssertion(raw.id);
+    // This sweep crosses tenants on purpose, so it carries each row's own
+    // owner rather than one principal for the whole run. hasTriplesForAssertion
+    // requires a principal now, and the honest one here is per row.
+    const existing = await repo.hasTriplesForAssertion(raw.id, raw.user_id);
     if (existing && !opts.forceRewrite) {
       stats.skippedExisting += 1;
       if (stats.scanned % batchSize === 0) opts.onProgress?.(stats.scanned, total);

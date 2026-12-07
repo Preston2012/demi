@@ -19,6 +19,31 @@ export const ProvenanceSchema = z.enum([
   Provenance.IMPORTED,
 ]);
 
+/**
+ * S93. WHERE a fact came from, as opposed to how it was classified.
+ *
+ * `Provenance` above and the `source` enum on AddMemoryInput both answer "how
+ * did this memory get made" with four and three fixed values. Neither can say
+ * "the Tuesday standup", "invoice 4471.pdf" or "the call with Rod on the 14th".
+ * The attribution bench proved the gap the hard way: its runner states in a
+ * comment that arbitrary source labels cannot persist through addMemory, so it
+ * builds an out-of-band map at seed time and feeds the judge a context string
+ * the engine never stored. Three of its five patterns then score exactly 0 of
+ * 48, and the two that pass are the two that never require naming a source.
+ *
+ * `label` is the citable, filterable name and is the only required part.
+ * `uri` and `observedAt` are optional detail. All three persist as their own
+ * nullable columns rather than a JSON blob, so `label` stays queryable, which
+ * is what "show me everything from that meeting" will need.
+ */
+export const MemoryOriginSchema = z.object({
+  label: z.string().min(1).max(256),
+  uri: z.string().min(1).max(1024).nullable().optional(),
+  observedAt: OffsetDateTimeSchema.nullable().optional(),
+});
+
+export type MemoryOrigin = z.infer<typeof MemoryOriginSchema>;
+
 export const TrustClass = {
   CONFIRMED: 'confirmed',
   AUTO_APPROVED: 'auto-approved',
@@ -170,6 +195,10 @@ export const MemoryRecordSchema = z.object({
   // and the write pipeline always sets it explicitly.
   userId: z.string().min(1).max(128).optional(),
   externalRef: z.string().min(1).max(256).nullable().optional(),
+  // S93: WHERE the fact came from. Distinct from `provenance` below, which says
+  // how it was classified. Null on every row written before S93 and on any
+  // write whose caller does not know an origin.
+  origin: MemoryOriginSchema.nullable().optional(),
   claim: z.string().min(1).max(2000),
   subject: z.string().min(1).max(500),
   scope: ScopeSchema,
@@ -328,6 +357,13 @@ export interface MetaMemoryStats {
   inhibitoryCount: number;
   frozenCount: number;
   coldStorageCount: number;
+  /**
+   * T-909: rows the owner archived. Two meanings, on purpose. Served view
+   * (injected header, memory_meta): archived rows that would otherwise be
+   * served, i.e. approved ones; not in totalMemories. Operator view (getStats,
+   * wholeStore): every archived row, pending review included.
+   */
+  archivedCount: number;
   hubCount: number;
 }
 
@@ -336,6 +372,9 @@ export interface MetaMemoryStats {
 export const AddMemoryInputSchema = z.object({
   user_id: UserIdSchema.optional(),
   external_ref: z.string().min(1).max(256).optional(),
+  // S93: optional origin. A caller that knows where a fact came from can say
+  // so; one that does not omits it and the column stays null.
+  origin: MemoryOriginSchema.optional(),
   claim: z.string().min(1).max(2000),
   subject: z.string().min(1).max(500).optional(),
   scope: ScopeSchema.optional().default(Scope.GLOBAL),
@@ -375,13 +414,26 @@ export type AddMemoryInput = z.infer<typeof AddMemoryInputSchema>;
 export const AddMemoryResultSchema = z.object({
   id: UuidSchema,
   trustClass: TrustClassSchema,
-  action: z.enum(['confirmed', 'stored', 'quarantined', 'rejected', 'duplicate']),
+  // F29: 'proposed' is what an agent credential's write returns. No memory row
+  // exists for it; `id` is the proposal's.
+  action: z.enum(['confirmed', 'stored', 'quarantined', 'rejected', 'duplicate', 'proposed']),
   reason: z.string(),
   conflictsWith: z.array(UuidSchema).optional(),
   // S49: existing memory IDs the new write temporally superseded.
   // Set when the write had explicit validFrom and existed older same-subject
   // related claims; write/index.ts has marked those facts invalid_at.
   supersedes: z.array(UuidSchema).optional(),
+  // F29: ids this write will supersede if it is approved. Nothing has been
+  // invalidated for them.
+  pendingSupersedes: z.array(UuidSchema).optional(),
+  // B4: on an idempotency hit, the audit row the FIRST call wrote. A duplicate
+  // used to return nothing about the audit trail, which read as "this write was
+  // never audited" when in fact it had been, once. The caller can now see which
+  // row records it.
+  auditId: UuidSchema.optional(),
+  // T-909: set (true) when the row this write duplicates is owner-archived, so
+  // the writer learns its text is stored but out of circulation.
+  archived: z.boolean().optional(),
 });
 
 export type AddMemoryResult = z.infer<typeof AddMemoryResultSchema>;
@@ -430,6 +482,14 @@ export interface InjectedMemory {
    * age-based staleness annotations without re-querying the repo.
    */
   validFrom?: string | null;
+  /**
+   * S93: WHERE the fact came from, surfaced so a consumer can cite it. Before
+   * this the engine had no citable origin at any layer: `externalRef` was the
+   * only free-text origin-shaped field and it appears nowhere in the injection
+   * payload, so no caller could attribute a fact even in principle. Null for
+   * rows written without one.
+   */
+  origin?: MemoryOrigin | null;
 }
 
 export interface ConflictNotice {
@@ -500,6 +560,15 @@ export interface FramingBlock {
     recency: 'current' | 'stale' | 'unknown';
     asOf?: string;
     confidence: 'high' | 'medium' | 'low';
+    /**
+     * S89. Age of this record against the question's reference time, in months.
+     * `aged` means old with NOTHING newer in the store, which is a different
+     * condition from `recency: 'stale'` (superseded by a newer stored record).
+     * A record can be `recency: 'current'` and `aged: true` at once, and that
+     * combination is exactly the case the S89 eval found the engine asserting.
+     */
+    ageMonths?: number;
+    aged?: boolean;
   }>;
   unresolvedConflicts: Array<{ subject: string; memoryIds: string[]; note: string }>;
   abstain: boolean;
@@ -545,11 +614,48 @@ export interface InjectionPayload {
     primingHits: number;
     queryType?: string;
     /**
+     * F-030: the names of the metadata fields above that are placeholders.
+     *
+     * hubExpansions, crossDomainHops, inhibitionsSuppressed and primingHits
+     * are hardcoded zeros sitting beside candidatesEvaluated and
+     * retrievalTimeMs, which are real. inhibitionsSuppressed is the one that
+     * misleads most: inhibition IS enforced, in retrieval/scorer.ts, and the
+     * count of what it suppressed is simply never propagated here. A reader
+     * sees zero suppressions and concludes nothing was filtered.
+     */
+    stubbed: string[];
+    /**
+     * F-030: whether appliedCap actually bound this result.
+     *
+     * appliedCap reports a CONFIGURED ceiling, not an enforcement event, and it
+     * reads as the latter next to servedCount. It is the configured value
+     * whether or not the cap did anything. This says which happened.
+     */
+    capEnforced: boolean;
+    /**
      * S55: ISO timestamp captured when the payload was built. Used by the
      * renderer to compute fact-age annotations for current-state queries.
      * Optional; renderer falls back to new Date().toISOString() if absent.
      */
     nowIso?: string;
+    /**
+     * Packet H T0.6: the truncation notice.
+     *
+     * The MCP surface accepted `limit: 100`, served 15 and reported neither
+     * figure, so a caller could not tell a short answer from a complete one.
+     * These four fields make the shortfall self-describing: what was asked for,
+     * what was served, the cap that produced the difference, and how many of
+     * the losses were the budget compiler's rather than the cap's.
+     *
+     * `requestedLimit` is undefined when the caller expressed no limit; no
+     * shortfall can be claimed against a request that was never made, so
+     * `truncated` is false in that case.
+     */
+    requestedLimit?: number;
+    servedCount?: number;
+    appliedCap?: number;
+    budgetDropped?: number;
+    truncated?: boolean;
   };
   /** L2 governance framing. Undefined unless emitted (P1). */
   framing?: FramingBlock;
@@ -600,7 +706,53 @@ export interface SystemStats extends RepositoryStats {
   lastSelfPlayScore: number | null;
   lastSelfPlayDate: string | null;
   memoryHealthGrade: 'A' | 'B' | 'C' | 'D' | 'F' | null;
+
+  /**
+   * C8: the names of the fields above whose values are placeholders rather
+   * than measurements.
+   *
+   * Thirteen of the Novel Council counters were hardcoded, and nothing in the
+   * payload told them apart from the eight the repository actually counts. A
+   * zero that was measured and a zero that was never computed are different
+   * claims and they looked identical, so every reader of GET /api/v1/stats and
+   * of the MCP memory_stats tool was told this engine has no hubs, no frozen
+   * rows and no cold storage.
+   *
+   * This lives in the payload rather than in a comment on purpose: a caller
+   * cannot read a comment. Wiring a counter to a real query means deleting its
+   * name from here, which is the only way to stop advertising it as a stub.
+   */
+  stubbedCounters: string[];
 }
+
+/**
+ * C8: the placeholder counters on SystemStats, named once so the payload and
+ * the test that guards it read from the same list.
+ *
+ * Wiring one to a real query means deleting its name here.
+ */
+/**
+ * F-030: the placeholder fields on InjectionPayload.metadata.
+ *
+ * Propagating one from the layer that computes it means deleting its name here.
+ */
+export const STUBBED_INJECTION_METADATA = [
+  'hubExpansions',
+  'crossDomainHops',
+  'inhibitionsSuppressed',
+  'primingHits',
+] as const;
+
+export const STUBBED_STAT_COUNTERS = [
+  'spokeCount',
+  'crossDomainLinkCount',
+  'inhibitionEdgeCount',
+  'procedureCount',
+  'decayPaused',
+  'lastSelfPlayScore',
+  'lastSelfPlayDate',
+  'memoryHealthGrade',
+] as const;
 
 // --- Valid trust class transitions (invariant) ---
 

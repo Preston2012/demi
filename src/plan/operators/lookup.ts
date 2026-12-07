@@ -29,21 +29,25 @@ export async function executeLookup(node: Lookup, ctx: OperatorContext): Promise
       const predicate = node.predicate ?? null;
       const entity = node.entity ? node.entity.trim().toLowerCase() : undefined;
 
+      // ctx.userId is the Packet 0 read partition and every one of these four
+      // reads dropped it, so a lookup returned every tenant's rows about the
+      // entity. The predicate-only branches are the broadest: with no entity
+      // and no tenant they hand back every row in the table sharing a verb.
       if (direction === 'op') {
         if (entity === undefined) {
           // predicate-only scan via the object/predicate index.
           if (predicate === null) return [];
-          return ctx.repo.searchTriplesByPredicate(predicate, LOOKUP_LIMIT);
+          return ctx.repo.searchTriplesByPredicate(predicate, LOOKUP_LIMIT, ctx.userId);
         }
-        return ctx.repo.searchTriplesByObject(entity, predicate, LOOKUP_LIMIT);
+        return ctx.repo.searchTriplesByObject(entity, predicate, LOOKUP_LIMIT, ctx.userId);
       }
 
       // direction === 'sp'
       if (entity === undefined) {
         if (predicate === null) return [];
-        return ctx.repo.searchTriplesByPredicate(predicate, LOOKUP_LIMIT);
+        return ctx.repo.searchTriplesByPredicate(predicate, LOOKUP_LIMIT, ctx.userId);
       }
-      return ctx.repo.searchTriplesBySubject(entity, predicate, LOOKUP_LIMIT);
+      return ctx.repo.searchTriplesBySubject(entity, predicate, LOOKUP_LIMIT, ctx.userId);
     },
     {
       operator_id: node.id,

@@ -1,0 +1,56 @@
+{
+  "declared": "2026-09-06",
+  "count": 10,
+  "statements": [
+    {
+      "sha256": "71583c37910ba72da299ca0b4b1567ba531ebb658610dc826dac0dbbced74a03",
+      "seen": 466,
+      "sql": "SELECT id, subject FROM memories WHERE canonical_subject IS NULL"
+    },
+    {
+      "sha256": "b4f9e9f2b2103d1a99f02acc8345a785a827ac789ad24787fe9a3527acbaf39b",
+      "seen": 71,
+      "sql": "SELECT COUNT(*) AS n FROM assertion_triples t JOIN memories m ON m.id = t.assertion_id WHERE (? = 1 OR t.slot_key IS NULL) AND m.deleted_at IS NULL"
+    },
+    {
+      "sha256": "a2d33ac8b30d5612c937243402353cb764eb87eacb2191d244279d8765721396",
+      "seen": 71,
+      "sql": "SELECT COUNT(*) AS n FROM assertion_triples t JOIN memories m ON m.id = t.assertion_id WHERE t.slot_key IS NOT NULL AND m.deleted_at IS NULL"
+    },
+    {
+      "sha256": "bb6669f287f31ebf9a335ae6bc8e0d0ff8eb0e2d0c5eb9500d59d7bb62cf8c40",
+      "seen": 71,
+      "sql": "SELECT t.rowid AS rid, t.assertion_id, t.subject, t.predicate, t.slot_key, m.user_id AS user_id, m.claim AS claim FROM assertion_triples t JOIN memories m ON m.id = t.assertion_id WHERE t.rowid > ? AND (? = 1 OR t.slot_key IS NULL) AND m.deleted_at IS NULL ORDER BY t.rowid LIMIT ?"
+    },
+    {
+      "sha256": "486ecd3baa4809a5942b6dfb5379fc95fb2dc5a55e4a04705fd861cf0215488c",
+      "seen": 54,
+      "sql": "SELECT user_id FROM memories WHERE id = ?"
+    },
+    {
+      "sha256": "7773c05413044a0f3239e38c43c9991b0a301de6c2a2bbd41f6ec62796a01c7c",
+      "seen": 17,
+      "sql": "UPDATE memories SET invalid_at = ? WHERE id = ? AND invalid_at IS NULL"
+    },
+    {
+      "sha256": "77fbfa3cb8d0e8fd644bab6c4dd02b9d66a478fdb193e8a608ec22725ad0368c",
+      "seen": 13,
+      "sql": "UPDATE memories SET invalid_at = ? WHERE id = ?"
+    },
+    {
+      "sha256": "cd4b79f2ddb4e7a0a92c5d18e549ac18566daa8af96de108049f55bb31b495d5",
+      "seen": 10,
+      "sql": "SELECT ei.entity_text AS entity_text, COUNT(DISTINCT ei.memory_id) AS n FROM entity_index ei JOIN memories m ON m.id = ei.memory_id WHERE m.deleted_at IS NULL AND instr(ei.entity_text, ':') = 0 GROUP BY ei.entity_text HAVING n >= ? ORDER BY n DESC, ei.entity_text ASC LIMIT ?"
+    },
+    {
+      "sha256": "68c6f14175e2e78bc80a5ee4b6abb12270c0c5abd04a4aa7d9952633c6812298",
+      "seen": 9,
+      "sql": "SELECT canonical_subject AS canonicalSubject, user_id AS userId, COUNT(*) AS n FROM memories WHERE canonical_subject IS NOT NULL AND canonical_subject != '' AND deleted_at IS NULL AND invalid_at IS NULL AND trust_class IN ('confirmed', 'auto-approved') AND review_status != 'rejected' GROUP BY canonical_subject, user_id"
+    },
+    {
+      "sha256": "c863e4c5a7f6b35f574f3d4edf6fbf922cb496dee58b391cbc05698e2331047b",
+      "seen": 1,
+      "sql": "DELETE FROM memories WHERE id = ?"
+    }
+  ]
+}

@@ -6,6 +6,7 @@
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
+import { SCRIPT_PRINCIPAL } from './principal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -54,7 +55,7 @@ async function main() {
   for (const { q, expected } of queries) {
     console.log(`Q: "${q}"`);
     console.log(`Expected: ${expected}`);
-    const result = await dispatch.search(q, 25);
+    const result = await dispatch.search(q, 25, undefined, SCRIPT_PRINCIPAL);
     console.log(`Retrieved ${result.payload.memories.length} facts:`);
     result.payload.memories.slice(0, 10).forEach((m: any, i: number) => {
       console.log(`  ${i + 1}. [${m.score.toFixed(3)}] ${m.claim.substring(0, 100)}`);

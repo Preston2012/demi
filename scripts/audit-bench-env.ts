@@ -1,66 +1,91 @@
 #!/usr/bin/env node
 /**
- * S59A: standalone bench-env audit script.
+ * Bench env audit. Answers the question the gate needs answered before a paid
+ * run: will this run carry the declared env.
  *
- * Spawns a fresh node process so it doesn't pollute caller's env.
- * Reads the bench profile from the centralized module + checks current
- * process.env state. Exits 0 if clean, 1 if mismatches found.
+ * S236: it used to answer a different question. It compared the profile against
+ * the env of whatever shell invoked it, without applying the profile, and called
+ * every difference a defect. ensureBenchEnv runs inside the runner at launch,
+ * after the gate has finished, so at gate time those values cannot be set yet.
+ * The audit reported 17 mismatches for every bench on every host every time, and
+ * the S87 handoff had to carry a note that its failures are mostly false
+ * positives. A check whose failures are documented as noise is not a check, and
+ * that note said to fix the gate rather than let overriding become a habit.
  *
- * Usage:
- *   tsx scripts/audit-bench-env.ts <bench-name>
+ * Two things are checkable before launch and both are checked here.
  *
- * Examples:
- *   tsx scripts/audit-bench-env.ts locomo
- *   tsx scripts/audit-bench-env.ts frame
+ *   1. APPLY. Run ensureBenchEnv(profile) in this process and confirm every
+ *      pinned key then holds its declared value. A profile that cannot satisfy
+ *      itself is a real defect, and it was invisible under the old noise.
+ *   2. CALL. Confirm the launcher names ensureBenchEnv, so the mechanism proven
+ *      in step 1 is one the run actually reaches. A launcher that never calls it
+ *      is the failure this script was written for.
  *
- * Used by pre-bench-gate.sh to verify the LAUNCHER's resolved env state
- * matches the bench profile. If a launcher forgets to call
- * ensureBenchEnv() OR a future code change drops a profile var, this
- * gate catches it before any compute is wasted.
+ * Usage: tsx scripts/audit-bench-env.ts <profile> [launcher-path]
+ * Exit 0 clean, 1 a real defect, 2 the audit could not run.
  */
-import { auditBenchEnv, type BenchName } from '../src/benchmark/lib/bench-env.js';
+import { readFileSync } from 'node:fs';
+import { auditBenchEnv, benchProfileKeys, ensureBenchEnv, type BenchName } from '../src/benchmark/lib/bench-env.js';
 
-const VALID_BENCHES = [
-  'locomo',
-  'beam',
-  'lme',
-  'clonemem',
-  'mab',
-  'dialsim',
-  'frame',
-  'vault',
-  'product',
-  'paraphrase',
-  'ece_brier',
-] as const;
+const profile = process.argv[2] as BenchName | undefined;
+const launcher = process.argv[3];
 
-const benchArg = process.argv[2];
-if (!benchArg) {
-  console.error('usage: tsx scripts/audit-bench-env.ts <bench-name>');
-  console.error(`valid benches: ${VALID_BENCHES.join(', ')}`);
+if (!profile) {
+  console.error('usage: tsx scripts/audit-bench-env.ts <profile> [launcher-path]');
+  console.error('0');
   process.exit(2);
 }
 
-if (!VALID_BENCHES.includes(benchArg as never)) {
-  console.error(`unknown bench: ${benchArg}`);
-  console.error(`valid benches: ${VALID_BENCHES.join(', ')}`);
+let mismatches: string[];
+try {
+  ensureBenchEnv(profile);
+  mismatches = auditBenchEnv(profile);
+} catch (err) {
+  console.error(`audit could not run for profile '${profile}': ${err instanceof Error ? err.message : String(err)}`);
+  console.error('0');
   process.exit(2);
 }
 
-// auditBenchEnv only checks state, doesn't override. We call it WITHOUT
-// running ensureBenchEnv first, that simulates what would happen if a
-// launcher forgot to call ensureBenchEnv. Mismatches = real defect.
-const mismatches = auditBenchEnv(benchArg as BenchName);
-if (mismatches.length === 0) {
-  console.log(`OK: bench-env profile '${benchArg}' matches current process.env`);
-  process.exit(0);
+const examined = benchProfileKeys(profile).length;
+if (examined === 0) {
+  console.error(`no profile named '${profile}', so nothing was examined, and examining nothing is not a pass.`);
+  console.error('0');
+  process.exit(2);
 }
-console.error(`FAIL: ${mismatches.length} mismatch(es) for bench '${benchArg}':`);
-for (const m of mismatches) {
-  console.error(`  ${m}`);
+
+let rc = 0;
+
+if (mismatches.length > 0) {
+  console.error(`PROFILE CANNOT SATISFY ITSELF: ${mismatches.length} key(s) wrong after ensureBenchEnv('${profile}')`);
+  for (const m of mismatches) console.error(`  ${m}`);
+  console.error('That is a defect in the profile or in ensureBenchEnv, not in the launcher.');
+  rc = 1;
+} else {
+  console.log(`profile '${profile}' applies cleanly: every pinned key holds its declared value`);
 }
-console.error('');
-console.error("Either the launcher forgot to call ensureBenchEnv('" + benchArg + "'),");
-console.error('OR the runner is being invoked outside the launcher (e.g. raw `tsx scripts/x.ts`).');
-console.error('Fix: ensure launcher exports the right vars OR uses ensureBenchEnv().');
-process.exit(1);
+
+if (launcher) {
+  let text = '';
+  try {
+    text = readFileSync(launcher, 'utf8');
+  } catch {
+    console.error(`LAUNCHER UNREADABLE: ${launcher}. Nothing was checked about the call site,`);
+    console.error('and checking nothing is not a pass.');
+    console.error(String(examined));
+    process.exit(2);
+  }
+  if (text.includes('ensureBenchEnv')) {
+    console.log(`launcher ${launcher} calls ensureBenchEnv`);
+  } else {
+    console.error(`LAUNCHER DOES NOT CALL ensureBenchEnv: ${launcher}`);
+    console.error('The profile above is correct and nothing in the run would apply it.');
+    rc = 1;
+  }
+} else {
+  console.log('no launcher given, so the call site was not checked. Pass one to check it.');
+}
+
+// The count is last on every path, pass or refusal, because one caller reads the
+// final line of every door to learn what it examined.
+console.log(String(examined));
+process.exit(rc);

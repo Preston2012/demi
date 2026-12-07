@@ -1,5 +1,5 @@
-import { v4 as uuid } from 'uuid';
-import type { IMemoryRepository } from '../repository/interface.js';
+import { randomUUID as uuid } from 'node:crypto';
+import { SYSTEM_SCOPE, type IMemoryRepository } from '../repository/interface.js';
 import type { MemoryHub } from '../schema/memory.js';
 import { AuditAction } from '../schema/audit.js';
 import { createLogger } from '../config.js';
@@ -34,7 +34,13 @@ export async function identifyHubCandidates(
 ): Promise<HubCandidate[]> {
   const candidates: HubCandidate[] = [];
 
-  for await (const record of repo.exportAll()) {
+  // S291: hub promotion reads and writes the system partition only, and always
+  // has. The omitted principal here resolved to 'system' and exportPage filters
+  // on it, so no tenant's memory has ever been a hub candidate. That is worth
+  // knowing rather than worth changing in a typing commit: the hub READ surface
+  // in mcp/adapter.ts is already principal-scoped, so the two halves disagree.
+  // Recorded in docs/principal-gaps.md.
+  for await (const record of repo.exportAll(SYSTEM_SCOPE)) {
     if (record.trustClass !== 'confirmed') continue;
     if (record.accessCount < minAccessCount) continue;
     if (record.claim.length > maxClaimLength) continue;
@@ -64,7 +70,12 @@ export async function promoteToHub(
   memoryId: string,
   hubType: string = 'principle',
 ): Promise<MemoryHub> {
-  const memory = await repo.getById(memoryId);
+  // memoryId arrives from an MCP tool argument. Scoping this read to the system
+  // partition is what it already did through the default, and it is the reason
+  // an arbitrary id cannot hydrate another tenant's row here: getById filters
+  // `AND user_id = @userId`. promoteToHub takes no principal, so a tenant's own
+  // memory cannot be promoted either. See the note on identifyHubCandidates.
+  const memory = await repo.getById(memoryId, SYSTEM_SCOPE);
   if (!memory) throw new Error(`Memory not found: ${memoryId}`);
 
   const hub: MemoryHub = {
@@ -78,11 +89,16 @@ export async function promoteToHub(
   await repo.createHub(hub);
   await repo.linkToHub(memoryId, hub.id);
 
-  await repo.appendAuditLog({
-    memoryId,
-    action: AuditAction.HUB_CREATED,
-    details: `Hub ${hub.id} created from memory. Type: ${hubType}`,
-  });
+  // The hub is an engine-owned object on the system partition, so its audit row
+  // is too. The memory it was built from is on that partition by the read above.
+  await repo.appendAuditLog(
+    {
+      memoryId,
+      action: AuditAction.HUB_CREATED,
+      details: `Hub ${hub.id} created from memory. Type: ${hubType}`,
+    },
+    SYSTEM_SCOPE,
+  );
 
   log.info({ hubId: hub.id, memoryId, hubType }, 'Hub created');
   return hub;

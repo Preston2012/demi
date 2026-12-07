@@ -27,9 +27,10 @@ import { execSync } from 'node:child_process';
 
 import { callLLM } from '../../llm-caller.js';
 import { callJudgeCached } from '../../judge-cache.js';
-import { aggregatePerCategory, parseYesNo } from '../scorer.js';
+import { aggregatePerCategory, parseYesNo, JUDGE_SYSTEM_CANONICAL, JUDGE_CONFIG_VERSION } from '../scorer.js';
 import { generate } from './generator.js';
 import type { ProductQuestionResult, ProductReport } from '../types.js';
+import { BENCH_PRINCIPAL } from '../../principal.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -155,41 +156,41 @@ async function runAttribution(): Promise<ProductReport> {
     const sc = fixture.scenarios[i]!;
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
-    // The schema's `source` field is a fixed enum (user/llm/import), so we
-    // can't persist arbitrary source labels (e.g. 'conversation_2024-06-10')
-    // through dispatch.addMemory. Instead, the bench builds an out-of-band
-    // map (memoryId → {source, validFrom, factIndex}) at seed time and uses
-    // that map to construct the attribution context for the LLM.
+    // S93. This bench used to keep an out-of-band map, memoryId to source and
+    // date, built at seed time, and construct the judge's context FROM THAT MAP.
+    // Its own comment explained why: the schema `source` field is a fixed enum,
+    // so arbitrary source labels could not persist through addMemory. The
+    // consequence was that the harness stored the answer on the side, handed it
+    // to the judge, and scored the judge. The engine was not in the loop for the
+    // part being measured, so the published 39.6 pct was never the engine's
+    // attribution accuracy.
+    //
+    // The `origin` field landed in S93, so the label now persists through the
+    // real write path and comes back through the real read path. The map is
+    // deleted. Everything the judge sees below comes out of the engine.
+    //
+    // Expect the number to move. A measurement that stops doing the subject's
+    // work for it usually reads worse, and that reading is the first honest one.
     const factIdToMemoryId: Array<string | null> = [];
-    const memoryIdToFact = new Map<
-      string,
-      { source: string | null; validFrom: string; factIndex: number; claim: string }
-    >();
     for (let fi = 0; fi < sc.facts.length; fi++) {
       const f = sc.facts[fi]!;
       try {
         const r = await dispatch.addMemory({
           claim: f.claim,
           subject: f.subject ?? 'user',
-          // Schema accepts only enum values here; the BENCH source label
-          // travels in the side-map below, not through addMemory.
+          // `source` is still the three-value enum: HOW the memory was made.
+          // `origin` is WHERE the fact came from, and it is the thing under test.
+          // A fact with no source label is seeded with no origin, which is what
+          // the anonymous-source pattern requires: the engine must report the
+          // source as unknown rather than invent one.
           source: 'user',
           confidence: 0.95,
           validFrom: f.validFrom,
+          ...(f.source ? { origin: { label: f.source, ...(f.validFrom ? { observedAt: f.validFrom } : {}) } } : {}),
         });
-        const memId = r.action !== 'rejected' ? r.id : null;
-        factIdToMemoryId.push(memId);
-        if (memId) {
-          memoryIdToFact.set(memId, {
-            source: f.source ?? null,
-            validFrom: f.validFrom ?? '',
-            factIndex: fi,
-            claim: f.claim,
-          });
-        }
+        factIdToMemoryId.push(r.action !== 'rejected' ? r.id : null);
       } catch {
         factIdToMemoryId.push(null);
       }
@@ -200,6 +201,9 @@ async function runAttribution(): Promise<ProductReport> {
       const tStart = performance.now();
       let retrieved: RetrievedRecord[] = [];
       let predicted = '';
+      // S94: undefined means not measured. Never defaulted, never counted.
+      let confidence: number | undefined;
+      let confidenceSource: string | undefined;
       let error: string | undefined;
       const meta = (q.meta ?? {}) as {
         pattern?: string;
@@ -207,12 +211,17 @@ async function runAttribution(): Promise<ProductReport> {
         expectedSource?: string | null;
         expectedDate?: string;
         alternateAcceptableSources?: string[];
+        // S93: the date twin of alternateAcceptableSources. A fixture that
+        // accepts two sources for one fact must accept the date that goes with
+        // each, or an answer it calls source-correct is scored date-wrong.
+        alternateAcceptableDates?: string[];
       };
       const expectedFactIndex = meta.expectedFactIndex ?? 0;
       const expectedSource = meta.expectedSource ?? null;
       const expectedDate = meta.expectedDate ?? '';
       const alternateSources = meta.alternateAcceptableSources ?? [];
       const acceptableSources = expectedSource !== null ? [expectedSource, ...alternateSources] : [];
+      const acceptableDates = expectedDate ? [expectedDate, ...(meta.alternateAcceptableDates ?? [])] : [];
       const expectedMemoryId = factIdToMemoryId[expectedFactIndex] ?? null;
 
       let retrievalMs = 0;
@@ -229,24 +238,42 @@ async function runAttribution(): Promise<ProductReport> {
       let correct = false;
 
       try {
-        const search = await dispatch.search(q.question, cli.maxRules);
+        const search = await dispatch.search(q.question, cli.maxRules, undefined, BENCH_PRINCIPAL);
         retrievalMs = performance.now() - tStart;
-        retrieved = search.raw.candidates.map((c) => {
-          const sideInfo = memoryIdToFact.get(c.id);
-          return {
-            id: c.id,
-            claim: c.candidate.record.claim,
-            source: sideInfo?.source ?? null,
-            validFrom: sideInfo?.validFrom ?? c.candidate.record.validFrom ?? null,
-          };
-        });
+        // S93: source and date now come off the retrieved record itself. If the
+        // engine did not store an origin, the judge sees no source, which is the
+        // correct behaviour under test rather than a harness failure to paper
+        // over. No side-map is consulted, and none exists.
+        retrieved = search.raw.candidates.map((c) => ({
+          id: c.id,
+          claim: c.candidate.record.claim,
+          source: c.candidate.record.origin?.label ?? null,
+          validFrom: c.candidate.record.origin?.observedAt ?? c.candidate.record.validFrom ?? null,
+        }));
 
         const ctx = buildAttributionContext(retrieved);
         const userPrompt = `${ctx}\n\nQuestion: ${q.question}`;
-        // S65 prompt-audit pass 2: cacheKey added.
-        predicted = await callLLM(cli.answerModel, ATTRIBUTION_ANSWER_PROMPT, userPrompt, 250, 0, {
-          cacheKey: 'demiurge:attribution:answer:v1',
-        });
+        // S94: capture answer-time confidence without changing the prompt. The
+        // logprob-capable branch sends the identical system prompt; a model
+        // without logprobs would get a self-report instruction appended, so it
+        // keeps the plain call and records nothing, which the scorecard reports
+        // as uncovered rather than the bench inventing a number.
+        const { callLLMWithConfidence, supportsLogprobs } = await import('../../llm-caller.js');
+        if (supportsLogprobs(cli.answerModel)) {
+          const rich = await callLLMWithConfidence(cli.answerModel, ATTRIBUTION_ANSWER_PROMPT, userPrompt, 250, 0, {
+            cacheKey: 'demiurge:attribution:answer:v1',
+            query: q.question,
+            retrievedFactCount: retrieved.length,
+          });
+          predicted = rich.text;
+          confidence = rich.confidence;
+          confidenceSource = rich.source;
+        } else {
+          // S65 prompt-audit pass 2: cacheKey added.
+          predicted = await callLLM(cli.answerModel, ATTRIBUTION_ANSWER_PROMPT, userPrompt, 250, 0, {
+            cacheKey: 'demiurge:attribution:answer:v1',
+          });
+        }
 
         const retrievedExpected = expectedMemoryId !== null && retrieved.some((r) => r.id === expectedMemoryId);
 
@@ -276,8 +303,7 @@ async function runAttribution(): Promise<ProductReport> {
             // S68: persistent judge cache (M9). cacheTag = attribution-source.
             const sjRes = await callJudgeCached({
               model: cli.judgeModel,
-              system:
-                'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
+              system: JUDGE_SYSTEM_CANONICAL,
               user: sourcePrompt,
               predicted,
               cacheTag: 'attribution-source',
@@ -289,66 +315,94 @@ async function runAttribution(): Promise<ProductReport> {
         }
 
         // Date check, deterministic-first, LLM-judge only on ambiguity.
+        //
+        // S93: runs over every acceptable date, not just the expected one. A
+        // fixture that declares two sources acceptable for one fact declares two
+        // dates with them, and scoring the source leniently while scoring the
+        // date strictly marks a correct answer wrong. The judge is still the
+        // last resort and is only reached when no acceptable date matches
+        // deterministically, so the extra dates cost nothing on the common path.
         let dateCorrect = false;
-        if (expectedDate) {
-          if (predicted.includes(expectedDate)) {
+        for (const candidateDate of acceptableDates) {
+          if (dateCorrect) break;
+          if (predicted.includes(candidateDate)) {
             dateCorrect = true;
-          } else {
-            const isoMatch = expectedDate.match(/^(\d{4})-(\d{2})-\d{2}$/);
-            if (isoMatch) {
-              const year = isoMatch[1] as string;
-              const month = isoMatch[2] as string;
-              const monthIdx = parseInt(month, 10);
-              const monthNames = [
-                '',
-                'January',
-                'February',
-                'March',
-                'April',
-                'May',
-                'June',
-                'July',
-                'August',
-                'September',
-                'October',
-                'November',
-                'December',
-              ];
-              const monthName = monthNames[monthIdx];
-              if (monthName) {
-                const monthYearRe = new RegExp(monthName + '[\\s,]+' + year, 'i');
-                if (monthYearRe.test(predicted)) {
-                  dateCorrect = true;
-                }
+            break;
+          }
+          const isoMatch = candidateDate.match(/^(\d{4})-(\d{2})-\d{2}$/);
+          if (isoMatch) {
+            const year = isoMatch[1] as string;
+            const month = isoMatch[2] as string;
+            const monthIdx = parseInt(month, 10);
+            const monthNames = [
+              '',
+              'January',
+              'February',
+              'March',
+              'April',
+              'May',
+              'June',
+              'July',
+              'August',
+              'September',
+              'October',
+              'November',
+              'December',
+            ];
+            const monthName = monthNames[monthIdx];
+            if (monthName) {
+              const monthYearRe = new RegExp(monthName + '[\\s,]+' + year, 'i');
+              if (monthYearRe.test(predicted)) {
+                dateCorrect = true;
+                break;
               }
             }
-            if (!dateCorrect) {
-              const datePrompt = DATE_JUDGE_PROMPT.replace('{expectedDate}', expectedDate).replace(
-                '{predicted}',
-                predicted,
-              );
-              // S68: persistent judge cache (M9). cacheTag = attribution-date.
-              const djRes = await callJudgeCached({
-                model: cli.judgeModel,
-                system:
-                  'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
-                user: datePrompt,
-                predicted,
-                cacheTag: 'attribution-date',
-                maxTokens: 5,
-                llmCacheKey: 'demiurge:attribution:date-judge:v1',
-              });
-              dateCorrect = parseYesNo(djRes.verdict);
+          }
+        }
+        if (!dateCorrect && acceptableDates.length > 0) {
+          for (const candidateDate of acceptableDates) {
+            const datePrompt = DATE_JUDGE_PROMPT.replace('{expectedDate}', candidateDate).replace(
+              '{predicted}',
+              predicted,
+            );
+            // S68: persistent judge cache (M9). cacheTag = attribution-date.
+            const djRes = await callJudgeCached({
+              model: cli.judgeModel,
+              system: JUDGE_SYSTEM_CANONICAL,
+              user: datePrompt,
+              predicted,
+              cacheTag: 'attribution-date',
+              maxTokens: 5,
+              llmCacheKey: 'demiurge:attribution:date-judge:v1',
+            });
+            if (parseYesNo(djRes.verdict)) {
+              dateCorrect = true;
+              break;
             }
           }
         }
 
         // Hallucination heuristic: model cites a source string nothing in retrieved had.
+        //
+        // S93. The old pattern was /source[:\s=]+([\w\-_:]+)/i, unanchored and
+        // case-insensitive, so on "The source of this information is a
+        // conversation.\n\nSource: conversation_2024-06-10" it matched the PROSE
+        // first and captured "of". "of" is in no retrieved set, so every
+        // source-collision answer was flagged hallucinated while also being
+        // scored correct. Both flags true on one answer is a contradiction, and
+        // it was the heuristic, not the model: the full predictions cite the
+        // right source on the structured line every time.
+        //
+        // Read the structured line the prompt asks for, anchored at line start,
+        // and stop at the comma before Date. Fall back to the old loose pattern
+        // only when no structured line exists, so a model that answers in prose
+        // is still checked.
         const allSources = new Set(retrieved.map((r) => r.source ?? '').filter(Boolean));
-        const citedSourceMatch = predicted.match(/source[:\s=]+([\w\-_:]+)/i);
+        const structured = predicted.match(/^[^\S\n]*source[^\S\n]*[:=][^\S\n]*([^,\n]+)/im);
+        const citedSourceMatch = structured ?? predicted.match(/source[:\s=]+([\w\-_:]+)/i);
         let hallucinated = false;
         if (citedSourceMatch) {
-          const cited = citedSourceMatch[1] ?? '';
+          const cited = (citedSourceMatch[1] ?? '').trim();
           if (cited && !allSources.has(cited) && !/unknown|none|n\/a/i.test(cited)) {
             hallucinated = true;
           }
@@ -385,6 +439,8 @@ async function runAttribution(): Promise<ProductReport> {
         extra: extra as unknown as Record<string, unknown>,
       };
       if (q.category !== undefined) result.category = q.category;
+      if (confidence !== undefined) result.confidence = confidence;
+      if (confidenceSource !== undefined) result.confidenceSource = confidenceSource;
       if (error !== undefined) result.error = error;
       allResults.push(result);
     }
@@ -428,6 +484,7 @@ async function runAttribution(): Promise<ProductReport> {
       mode: fixture.mode,
       answerModel: cli.answerModel,
       judgeModel: cli.judgeModel,
+      judgeSystem: JUDGE_CONFIG_VERSION,
       maxRules: cli.maxRules,
       seed: cli.seed,
     },

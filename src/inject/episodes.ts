@@ -33,24 +33,36 @@ export interface InjectedEpisode {
 export function searchEpisodeVec(
   db: Database.Database,
   queryEmbedding: number[],
-  limit: number = 10,
+  limit: number,
+  userId: string,
 ): Array<{ id: string; score: number }> {
   try {
     const rows = db
       .prepare(
         `
-      SELECT id, distance FROM episode_vec
-      WHERE embedding MATCH ?
+      SELECT ev.id AS id, vec_distance_cosine(ev.embedding, ?) AS distance
+      FROM episode_vec ev
+      JOIN episodes e ON e.id = ev.id
+      WHERE e.user_id = ?
       ORDER BY distance ASC
       LIMIT ?
     `,
       )
-      .all(new Float32Array(queryEmbedding), limit) as Array<{ id: string; distance: number }>;
+      .all(new Float32Array(queryEmbedding), userId, limit) as Array<{ id: string; distance: number }>;
 
-    // sqlite-vec returns L2 distance. Convert to cosine-like score (1 - normalized distance)
+    // S91 A36: this was `1 - distance / 2` over a MATCH distance, described in
+    // a comment as an approximate cosine. It is not one. It is monotonic in
+    // cosine, so it ranked correctly and read plausibly, which is how a third
+    // distinct distance-to-score formula survived beside the other two.
+    //
+    // Scoring with vec_distance_cosine rather than MATCH makes this independent
+    // of what metric the table declares, so it cannot drift out of step with
+    // the migration the way the two dedup paths drifted out of step with each
+    // other. sqlite-vec has no ANN index (S91 A41), so MATCH was a full scan
+    // here regardless and nothing is given up by not using it.
     return rows.map((r) => ({
       id: r.id,
-      score: 1 - r.distance / 2, // Approximate cosine from L2 for normalized vectors
+      score: 1 - r.distance,
     }));
   } catch (err) {
     log.warn({ err }, 'Episode vec search failed');
@@ -61,8 +73,10 @@ export function searchEpisodeVec(
 /**
  * Load full episode data with member fact claims.
  */
-function loadEpisode(db: Database.Database, episodeId: string): InjectedEpisode | null {
-  const ep = db.prepare('SELECT * FROM episodes WHERE id = ?').get(episodeId) as Record<string, unknown> | undefined;
+function loadEpisode(db: Database.Database, episodeId: string, userId: string): InjectedEpisode | null {
+  const ep = db.prepare('SELECT * FROM episodes WHERE id = ? AND user_id = ?').get(episodeId, userId) as
+    | Record<string, unknown>
+    | undefined;
   if (!ep) return null;
 
   const facts = db
@@ -70,11 +84,11 @@ function loadEpisode(db: Database.Database, episodeId: string): InjectedEpisode 
       `
     SELECT m.claim FROM episode_facts ef
     JOIN memories m ON m.id = ef.fact_id
-    WHERE ef.episode_id = ?
+    WHERE ef.episode_id = ? AND m.user_id = ?
     ORDER BY ef.ordinal ASC
   `,
     )
-    .all(episodeId) as Array<{ claim: string }>;
+    .all(episodeId, userId) as Array<{ claim: string }>;
 
   return {
     id: ep.id as string,
@@ -91,8 +105,15 @@ function loadEpisode(db: Database.Database, episodeId: string): InjectedEpisode 
 /**
  * Get episode member fact IDs for candidate pool boosting.
  */
-export function getEpisodeMemberFactIds(db: Database.Database, episodeId: string): string[] {
-  const rows = db.prepare('SELECT fact_id FROM episode_facts WHERE episode_id = ?').all(episodeId) as Array<{
+export function getEpisodeMemberFactIds(db: Database.Database, episodeId: string, userId: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT ef.fact_id AS fact_id
+       FROM episode_facts ef
+       JOIN episodes e ON e.id = ef.episode_id
+       WHERE ef.episode_id = ? AND e.user_id = ?`,
+    )
+    .all(episodeId, userId) as Array<{
     fact_id: string;
   }>;
   return rows.map((r) => r.fact_id);
@@ -105,16 +126,17 @@ export function getEpisodeMemberFactIds(db: Database.Database, episodeId: string
 export function getInjectableEpisodes(
   db: Database.Database,
   queryEmbedding: number[],
-  limit: number = 5,
+  limit: number,
+  userId: string,
 ): InjectedEpisode[] {
   const threshold = parseFloat(process.env.EPISODE_COSINE_THRESHOLD || String(DEFAULT_COSINE_THRESHOLD));
-  const vecResults = searchEpisodeVec(db, queryEmbedding, limit * 2);
+  const vecResults = searchEpisodeVec(db, queryEmbedding, limit * 2, userId);
 
   const episodes: InjectedEpisode[] = [];
   for (const vr of vecResults) {
     if (vr.score < threshold) continue;
 
-    const ep = loadEpisode(db, vr.id);
+    const ep = loadEpisode(db, vr.id, userId);
     if (!ep) continue;
 
     ep.cosine_score = vr.score;

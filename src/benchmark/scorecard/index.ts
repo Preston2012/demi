@@ -51,7 +51,13 @@ export {
   type CellRunPoint,
   type SameConfigGroup,
 } from './analysis.js';
-export { buildRecords, selectLatestRuns, type BuildOptions, type BuildResult } from './pipeline.js';
+export {
+  buildRecords,
+  selectLatestRuns,
+  selectLatestRunsAtBaselineConfig,
+  type BuildOptions,
+  type BuildResult,
+} from './pipeline.js';
 export {
   computeVariance,
   driftSlope,

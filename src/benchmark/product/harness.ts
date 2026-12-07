@@ -20,7 +20,14 @@ import { resolve, dirname } from 'node:path';
 import { execSync } from 'node:child_process';
 
 import type { ProductFixture, ProductQuestionResult, ProductReport, ProductScenario } from './types.js';
-import { aggregatePerCategory, buildSemanticJudgePrompt, parseYesNo } from './scorer.js';
+import {
+  aggregatePerCategory,
+  buildSemanticJudgePrompt,
+  parseYesNo,
+  JUDGE_SYSTEM_CANONICAL,
+  JUDGE_CONFIG_VERSION,
+} from './scorer.js';
+import { BENCH_PRINCIPAL } from '../principal.js';
 
 export interface RunProductBenchOpts {
   fixture: ProductFixture;
@@ -93,13 +100,7 @@ async function defaultScorer(input: ScorerInput): Promise<ScorerOutput> {
     input.judgePromptTemplate ? { promptTemplate: input.judgePromptTemplate } : {},
   );
   // S65 prompt-audit pass 2: tightened judge system.
-  const judge = await input.callLLM(
-    input.judgeModel,
-    'You are a strict benchmark evaluator. Respond on a single line with the single word "yes" or "no" as instructed by the user prompt.',
-    prompt,
-    5,
-    0,
-  );
+  const judge = await input.callLLM(input.judgeModel, JUDGE_SYSTEM_CANONICAL, prompt, 5, 0);
   return { correct: parseYesNo(judge), outcome: parseYesNo(judge) ? 'correct' : 'wrong' };
 }
 
@@ -113,7 +114,7 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
     callLLM,
     outputPath,
     customScorer,
-    answerPromptTemplate = DEFAULT_ANSWER_PROMPT,
+    answerPromptTemplate,
     judgePromptTemplate,
     onProgress,
   } = opts;
@@ -138,7 +139,6 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
     const scenario = fixture.scenarios[i]!;
     const repo = new SqliteMemoryRepository({ ...config, dbPath: ':memory:' });
     await repo.initialize();
-    await repo.setMetadata('last_activity', new Date().toISOString());
     const dispatch = createCoreDispatch(repo, config);
 
     let seeded = 0;
@@ -161,6 +161,9 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
     for (const q of scenario.queries) {
       const totalStart = performance.now();
       let predicted = '';
+      // S94: see run-fixture.ts. Undefined means not measured, never zero.
+      let confidence: number | undefined;
+      let confidenceSource: string | undefined;
       let retrieved_count = 0;
       let retrieved_ids: string[] = [];
       let retrieved_claims: string[] = [];
@@ -170,7 +173,7 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
 
       try {
         const tStart = performance.now();
-        const search = await dispatch.search(q.question, maxRules);
+        const search = await dispatch.search(q.question, maxRules, undefined, BENCH_PRINCIPAL);
         retrieval_ms = performance.now() - tStart;
         retrieved_count = search.raw.candidates.length;
         retrieved_ids = search.raw.candidates.map((c) => c.id);
@@ -178,9 +181,33 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
 
         const userPrompt = `Context:\n${search.contextText}\n\nQuestion: ${q.question}`;
         // S65 prompt-audit pass 2: cacheKey added.
-        predicted = await callLLM(answerModel, answerPromptTemplate, userPrompt, 200, 0, {
-          cacheKey: 'demiurge:product-harness:answer:v1',
-        });
+        // S85 bench-honesty: route the answer prompt through the engine's
+        // getPromptForQuery(queryType) so the bench measures the SAME per-category
+        // prod prompt as production (S65 prompt-honesty), not a hardcoded bench prompt.
+        // An explicit answerPromptTemplate (if a caller passes one) still wins.
+        const { getPromptForQuery: getProdPrompt } = await import('../../inject/prompts.js');
+        const qType = search.raw.metadata.queryType;
+        const promptToUse = answerPromptTemplate ?? (qType ? getProdPrompt(qType, q.question) : DEFAULT_ANSWER_PROMPT);
+        // S94: capture answer-time confidence without changing the prompt. The
+        // logprob-capable branch of callLLMWithConfidence sends `promptToUse`
+        // unmodified; a model without logprobs would get a self-report
+        // instruction appended, so it keeps the plain call and stays uncovered.
+        const { callLLMWithConfidence, supportsLogprobs } = await import('../llm-caller.js');
+        const answerCacheKey = `demiurge:product-harness:answer:v2:${qType ?? 'default'}`;
+        if (supportsLogprobs(answerModel)) {
+          const rich = await callLLMWithConfidence(answerModel, promptToUse, userPrompt, 200, 0, {
+            cacheKey: answerCacheKey,
+            query: q.question,
+            retrievedFactCount: retrieved_count,
+          });
+          predicted = rich.text;
+          confidence = rich.confidence;
+          confidenceSource = rich.source;
+        } else {
+          predicted = await callLLM(answerModel, promptToUse, userPrompt, 200, 0, {
+            cacheKey: answerCacheKey,
+          });
+        }
 
         const scorerInput: ScorerInput = {
           scenario,
@@ -212,6 +239,8 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
         total_ms,
       };
       if (q.category !== undefined) result.category = q.category;
+      if (confidence !== undefined) result.confidence = confidence;
+      if (confidenceSource !== undefined) result.confidenceSource = confidenceSource;
       if (scoreOut.outcome !== undefined) result.outcome = scoreOut.outcome;
       if (scoreOut.extra !== undefined) result.extra = scoreOut.extra;
       if (error !== undefined) result.error = error;
@@ -240,7 +269,14 @@ export async function runProductBench(opts: RunProductBenchOpts): Promise<Produc
     upstream_version: fixture.upstream_version,
     timestamp: new Date().toISOString(),
     commit,
-    config: { mode: fixture.mode, answerModel, judgeModel, maxRules, ...(seed !== undefined ? { seed } : {}) },
+    config: {
+      mode: fixture.mode,
+      answerModel,
+      judgeModel,
+      judgeSystem: JUDGE_CONFIG_VERSION,
+      maxRules,
+      ...(seed !== undefined ? { seed } : {}),
+    },
     summary: { totalQuestions: total, correct, accuracy: total > 0 ? correct / total : 0, perCategory },
     results: allResults,
   };

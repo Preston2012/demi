@@ -1,3 +1,4 @@
+import { SCRIPT_PRINCIPAL } from './principal.js';
 /**
  * Steering injection real-engine scenario harness (S80).
  *
@@ -72,7 +73,7 @@ async function main(): Promise<void> {
   {
     const { dispatch } = await fresh();
     await addFact(dispatch, 'I live in Bandon, Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const f = r.payload.framing;
     console.log('   framing:', JSON.stringify(f));
     check('framing present', !!f);
@@ -87,7 +88,7 @@ async function main(): Promise<void> {
     const t = isoDaysAgo(5);
     await addFact(dispatch, 'I live in Bandon Oregon', 'location', t);
     await addFact(dispatch, 'I live in Portland Oregon', 'location', t);
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const f = r.payload.framing;
     console.log('   framing:', JSON.stringify(f));
     console.log('   conflicts:', JSON.stringify(r.payload.conflicts));
@@ -101,7 +102,7 @@ async function main(): Promise<void> {
     const { dispatch } = await fresh();
     await addFact(dispatch, 'I live in Bandon Oregon', 'location', isoDaysAgo(30));
     await addFact(dispatch, 'I live in Eugene Oregon', 'location', new Date().toISOString());
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const f = r.payload.framing;
     const claims = r.payload.memories.map((m: { claim: string }) => m.claim);
     console.log('   framing:', JSON.stringify(f));
@@ -117,7 +118,7 @@ async function main(): Promise<void> {
     // Empty memory: abstain fires only when retrieval returns zero candidates.
     // (A populated DB returns the top-k even for an off-topic query, because
     // grounding is presence-based, not relevance-based. See report note.)
-    const r = await dispatch.search('What is my dog name?');
+    const r = await dispatch.search('What is my dog name?', undefined, undefined, SCRIPT_PRINCIPAL);
     const f = r.payload.framing;
     console.log('   framing:', JSON.stringify(f));
     console.log('   memories:', r.payload.memories.length);
@@ -129,9 +130,9 @@ async function main(): Promise<void> {
   console.log('\n[L3-S5] set one preference -> appears in steering');
   {
     const { dispatch } = await fresh();
-    await dispatch.setPreference('verbosity', 'concise');
+    await dispatch.setPreference('verbosity', 'concise', SCRIPT_PRINCIPAL);
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const s = r.payload.steering;
     console.log('   steering:', JSON.stringify(s));
     const byDim = Object.fromEntries((s?.interactionPrefs ?? []).map((p: { dimension: string; value: string }) => [p.dimension, p.value]));
@@ -141,11 +142,11 @@ async function main(): Promise<void> {
   console.log('\n[L3-S6] set a preference twice -> only the current value');
   {
     const { dispatch } = await fresh();
-    await dispatch.setPreference('verbosity', 'concise');
+    await dispatch.setPreference('verbosity', 'concise', SCRIPT_PRINCIPAL);
     await new Promise((r) => setTimeout(r, 8));
-    await dispatch.setPreference('verbosity', 'verbose');
+    await dispatch.setPreference('verbosity', 'verbose', SCRIPT_PRINCIPAL);
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const s = r.payload.steering;
     console.log('   steering:', JSON.stringify(s));
     const prefs = (s?.interactionPrefs ?? []).filter((p: { dimension: string }) => p.dimension === 'verbosity');
@@ -156,10 +157,10 @@ async function main(): Promise<void> {
   console.log('\n[L3-S7] two dimensions -> both present');
   {
     const { dispatch } = await fresh();
-    await dispatch.setPreference('verbosity', 'concise');
-    await dispatch.setPreference('units', 'metric');
+    await dispatch.setPreference('verbosity', 'concise', SCRIPT_PRINCIPAL);
+    await dispatch.setPreference('units', 'metric', SCRIPT_PRINCIPAL);
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const s = r.payload.steering;
     console.log('   steering:', JSON.stringify(s));
     const byDim = Object.fromEntries((s?.interactionPrefs ?? []).map((p: { dimension: string; value: string }) => [p.dimension, p.value]));
@@ -180,9 +181,11 @@ async function main(): Promise<void> {
       timeframe_end: null,
       session_source: null,
       fact_count: 0,
+      // The harness writes as the same principal addFact uses above.
+      userId: 'system',
     });
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const s = r.payload.steering;
     console.log('   steering.continuity:', JSON.stringify(s?.continuity));
     check('current focus is episode title', s?.continuity?.currentFocus === 'Planning a pottery studio', `got ${s?.continuity?.currentFocus}`);
@@ -191,11 +194,11 @@ async function main(): Promise<void> {
   console.log('\n[L3-S9] correction -> recent corrections');
   {
     const { dispatch } = await fresh();
-    await dispatch.setPreference('verbosity', 'concise');
+    await dispatch.setPreference('verbosity', 'concise', SCRIPT_PRINCIPAL);
     await new Promise((r) => setTimeout(r, 8));
-    await dispatch.setPreference('verbosity', 'verbose');
+    await dispatch.setPreference('verbosity', 'verbose', SCRIPT_PRINCIPAL);
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const s = r.payload.steering;
     console.log('   steering.continuity:', JSON.stringify(s?.continuity));
     const rc = s?.continuity?.recentCorrections ?? [];
@@ -208,7 +211,7 @@ async function main(): Promise<void> {
   {
     const { dispatch } = await fresh();
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     console.log('   answerStyle:', JSON.stringify(r.payload.answerStyle));
     check('answerStyle undefined by default', r.payload.answerStyle === undefined);
   }
@@ -217,7 +220,7 @@ async function main(): Promise<void> {
   {
     const { dispatch } = await fresh();
     await addFact(dispatch, 'I live in Bandon Oregon', 'location');
-    const r = await dispatch.search('Where do I live?');
+    const r = await dispatch.search('Where do I live?', undefined, undefined, SCRIPT_PRINCIPAL);
     const onConfig = { ...DEFAULT_INJECTION_CONFIG, answerStyle: true };
     const block = buildAnswerStyleBlock(r.payload, onConfig);
     console.log('   queryType:', r.payload.metadata?.queryType, ' answerStyle:', JSON.stringify(block));
@@ -232,10 +235,10 @@ async function main(): Promise<void> {
     const t = isoDaysAgo(5);
     await addFact(dispatch, 'I work at Acme Corp', 'employer', t);
     await addFact(dispatch, 'I work at Globex Corp', 'employer', t);
-    await dispatch.setPreference('tone', 'concise');
+    await dispatch.setPreference('tone', 'concise', SCRIPT_PRINCIPAL);
     await new Promise((r) => setTimeout(r, 8));
-    await dispatch.setPreference('tone', 'formal');
-    const r = await dispatch.search('Where do I work?');
+    await dispatch.setPreference('tone', 'formal', SCRIPT_PRINCIPAL);
+    const r = await dispatch.search('Where do I work?', undefined, undefined, SCRIPT_PRINCIPAL);
     const f = r.payload.framing;
     const s = r.payload.steering;
     console.log('   framing:', JSON.stringify(f));

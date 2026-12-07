@@ -67,6 +67,12 @@ export interface PublicBenchQuestionResult {
   predicted: string;
   correct: boolean;
   judge_score?: number;
+  /** S94: answer-time confidence, present when the answer model exposes
+   *  logprobs. Absent is honest: the scorecard reports it as uncovered rather
+   *  than assuming a value. */
+  confidence?: number;
+  /** S94: 'logprobs' | 'self-report' | 'linguistic-fallback'. */
+  confidenceSource?: string;
   retrieved_count: number;
   retrieved_ids: string[];
   context_text_len: number;

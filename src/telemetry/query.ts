@@ -13,7 +13,7 @@
  * Prometheus gauges).
  */
 
-import Database from 'better-sqlite3-multiple-ciphers';
+import type Database from 'better-sqlite3-multiple-ciphers';
 import { getStorage } from './storage.js';
 
 export interface TimeWindow {
@@ -105,25 +105,15 @@ const DEFAULT_LIMIT = 1000;
 const MAX_LIMIT = 10000;
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+// B6: the read handle comes from the storage, under the store key. A bare
+// driver with no key read a keyed telemetry.db as "file is not a database", so
+// on an encrypted deployment the admin routes and the CLI failed. S324: the
+// prune no longer opens a handle of its own (pruneOlderThan below).
 function openReadDb(): Database.Database | null {
   const storage = getStorage();
   if (!storage || !storage.isEnabled()) return null;
-  const dbPath = storage.getDbPath();
-  if (!dbPath) return null;
   try {
-    return new Database(dbPath, { readonly: true, fileMustExist: true });
-  } catch {
-    return null;
-  }
-}
-
-function openWriteDb(): Database.Database | null {
-  const storage = getStorage();
-  if (!storage) return null;
-  const dbPath = storage.getDbPath();
-  if (!dbPath) return null;
-  try {
-    return new Database(dbPath);
+    return storage.openSecondaryHandle({ readonly: true });
   } catch {
     return null;
   }
@@ -401,32 +391,15 @@ export function queryPromGauges(): PromGauges {
   }
 }
 
+/**
+ * The operator's prune (CLI prune-old, POST /admin/telemetry/prune).
+ *
+ * S324: it runs the engine's own retention, TelemetryStorage.pruneOlderThan
+ * over pruneOldEvents, on the storage's handle. It used to open a second
+ * handle and keep its own table list, which left out retrievals and
+ * injections, and that handle did not zero freed pages.
+ */
 export function pruneOlderThan(retentionDays: number): { rows_deleted: Record<string, number> } {
-  const db = openWriteDb();
-  if (!db) return { rows_deleted: {} };
-  try {
-    const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
-    const tables = [
-      { table: 'spans', column: 'started_at' },
-      { table: 'decisions', column: 'created_at' },
-      { table: 'conflicts', column: 'created_at' },
-      { table: 'refusals', column: 'created_at' },
-      { table: 'llm_calls', column: 'created_at' },
-      { table: 'cache_events', column: 'created_at' },
-      { table: 'auth_events', column: 'created_at' },
-      { table: 'rate_limit_events', column: 'created_at' },
-      { table: 'errors', column: 'created_at' },
-      { table: 'deprecation_events', column: 'created_at' },
-      { table: 'bodies', column: 'created_at' },
-      { table: 'traces', column: 'started_at' },
-    ];
-    const rows_deleted: Record<string, number> = {};
-    for (const { table, column } of tables) {
-      const info = db.prepare(`DELETE FROM ${table} WHERE ${column} < ?`).run(cutoff);
-      rows_deleted[table] = info.changes;
-    }
-    return { rows_deleted };
-  } finally {
-    db.close();
-  }
+  const storage = getStorage();
+  return { rows_deleted: storage?.pruneOlderThan(retentionDays) ?? {} };
 }

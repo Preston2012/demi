@@ -28,6 +28,9 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 
 import { computeManifest, manifestedFilename, AdapterMode } from '../src/benchmark/lib/manifest.js';
 import { maybeStoneForMaterializer } from '../src/benchmark/lib/stone-wiring.js';
 import { withTrace } from '../src/telemetry/index.js';
+import { totals as spendTotals, summary as spendSummary } from '../src/llm/spend-ledger.js';
+import { captureRetrieval, emptyCapture } from '../src/benchmark/lib/retrieval-capture.js';
+import { assertPreBenchGate } from '../src/benchmark/lib/pre-bench-gate.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ABILITIES = [
   'abstention',
@@ -61,6 +64,19 @@ interface BeamResult {
   query_type: string;
   nugget_scores: boolean[];
   nugget_score: number;
+  /**
+   * S94: the rubric text, not just whether each nugget passed.
+   *
+   * 120 of 300 rows have an empty `expected` because those abilities are graded
+   * against a checklist rather than a reference answer. Recording only the
+   * booleans left the ground truth inside the runner, so a downstream judge had
+   * nothing to score against and the rows were skipped as having no text.
+   */
+  rubric: string[];
+  /** S94: answer-time confidence from dispatch.answer(). Recorded, never acted
+   *  on here: the bench measures the signal, it does not gate on it. */
+  confidence?: number;
+  confidenceSource?: string;
   difficulty: string;
   facts_seeded: number;
   retrieval_ms: number;
@@ -82,6 +98,10 @@ function parseBeamDate(raw: string | undefined): string | undefined {
 }
 
 async function main() {
+  // R3 door: this is a paid run whose result becomes the archive every later
+  // number is judged against. The gate is here and not in the launchers because
+  // the runner is the one place every entry point arrives at.
+  assertPreBenchGate('beam');
   // S59A: bench-env preamble
   const { ensureBenchEnv } = await import('../src/benchmark/lib/bench-env.js');
   const { initBenchTelemetry } = await import('../src/benchmark/lib/bench-telemetry.js');
@@ -493,10 +513,14 @@ async function main() {
             query_type: searchResult.raw.metadata.queryType,
             nugget_scores: nuggetScores,
             nugget_score: nuggetScore,
+            rubric: rubricNuggets,
+            confidence: result.confidence,
+            confidenceSource: result.confidenceSource,
             difficulty: q.difficulty,
             facts_seeded: seeded,
             retrieval_ms: retrievalMs,
             total_ms: totalMs,
+            ...captureRetrieval(searchResult),
           });
 
           if (qi === 0) {
@@ -512,6 +536,12 @@ async function main() {
             ability,
             question: q.question,
             expected: expectedAnswer,
+            // S95: the error path was the one row shape that never carried the
+            // rubric, because PR #212 added the field on the happy path and
+            // nothing type checked scripts/ to catch the other one. A row with
+            // no ground truth is skipped by the contradiction classifier as
+            // no-text, so every question that threw was unjudgeable forever.
+            rubric: rubricNuggets,
             predicted: '',
             answer_model: '',
             query_type: '',
@@ -521,6 +551,7 @@ async function main() {
             facts_seeded: seeded,
             retrieval_ms: 0,
             total_ms: performance.now() - qStart,
+            ...emptyCapture(),
           });
           console.error(`    ${ability} Q${qi}: ERROR:`, err instanceof Error ? err.message : err);
         }
@@ -592,8 +623,45 @@ async function main() {
     benchmark: `beam-${size.toLowerCase()}`,
     timestamp: new Date().toISOString(),
     manifest,
-    config: { size, maxRules, answerModel, judgeModel, mini, routed: process.env.ANSWER_ROUTING === 'true' },
-    summary: { total: allResults.length, overallScore, conversations: convDirs.length },
+    config: {
+      size,
+      maxRules,
+      // S107: this block recorded no retrieval weights, so two BEAM runs at
+      // different weights were indistinguishable from their own artefacts, and
+      // the config-equality refusal in scripts/m2-structural-replay.ts could
+      // not be applied to a BEAM run at all. manifest env_config_hash is not
+      // the backstop: it covers HYBRID_FUSION_MODE and none of the other four.
+      // Read from the RESOLVED config, never from process.env, for the reason
+      // the LOCOMO block records against hybridFusionMode.
+      lexicalWeight: config.lexicalWeight,
+      vectorWeight: config.vectorWeight,
+      freshnessHalfLifeDays: config.freshnessHalfLifeDays,
+      candidateOverfetchMultiplier: config.candidateOverfetchMultiplier,
+      hybridFusionMode: config.hybridFusionMode,
+      answerModel,
+      judgeModel,
+      mini,
+      routed: process.env.ANSWER_ROUTING === 'true',
+    },
+    summary: {
+      total: allResults.length,
+      overallScore,
+      conversations: convDirs.length,
+      // W0/S108: the token receipt, identical to the LOCOMO block. Read from
+      // the spend ledger, which recorded every call as it completed, rather
+      // than counted a second time here. `unpricedCalls` is separate because a
+      // model with no price entry yields null, never 0, so a run containing one
+      // has a cost that is a FLOOR and this field is what says so.
+      tokens: {
+        calls: spendTotals().calls,
+        tokensIn: spendTotals().tokensIn,
+        tokensOut: spendTotals().tokensOut,
+        costUsd: spendTotals().costUsd,
+        unpricedCalls: spendTotals().unpricedCalls,
+        ledgerLoadedFrom: spendTotals().ledgerLoadedFrom,
+        byProvider: spendSummary(),
+      },
+    },
     byAbility,
     byDiff,
     byConv,

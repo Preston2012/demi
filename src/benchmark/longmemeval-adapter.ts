@@ -19,6 +19,7 @@ import type {
   ExtractedFactsCache,
 } from './longmemeval-types.js';
 import { judgeAnswer } from './longmemeval-evaluator.js';
+import { BENCH_PRINCIPAL } from './principal.js';
 
 export interface LongMemEvalConfig {
   maxRules: number;
@@ -127,7 +128,7 @@ export async function runLongMemEval(
     const retrievalStart = performance.now();
     let hypothesis = '';
     try {
-      const searchResult = await dispatch.search(entry.question, benchConfig.maxRules);
+      const searchResult = await dispatch.search(entry.question, benchConfig.maxRules, undefined, BENCH_PRINCIPAL);
       const retrievalTimeMs = performance.now() - retrievalStart;
 
       hypothesis = await benchConfig.answerFn(searchResult.contextText, entry.question);

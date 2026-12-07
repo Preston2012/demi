@@ -1,9 +1,11 @@
 import { dedupInjectionSet } from './dedup-injection.js';
+import { loggableQuery } from '../config/content-capture.js';
 import { onByDefault } from '../config/flag-defaults.js';
 import { bridgeAllEnabled } from './bridge-policy.js';
 import type { IMemoryRepository } from '../repository/interface.js';
 import type { Config } from '../config.js';
 import { createLogger } from '../config.js';
+import { ValidationError } from '../errors.js';
 import { searchLexical } from './lexical.js';
 import { searchVector } from './vector.js';
 import {
@@ -96,6 +98,28 @@ export interface RetrievalResult {
 }
 
 /**
+ * Packet H T0.4: the weights the given fusion mode actually consumes.
+ *
+ * The telemetry row used to carry the full linear ScoringWeights whatever mode
+ * ran. Production runs `additive`, whose only weight input is entityBoostWeight
+ * -- rankAdditive below hardcodes provenance, freshness, confirmedBonus and
+ * contradictionPenalty to zero by design. Logging those four alongside the
+ * scores they never touched is what made half the ranking weight mass read as
+ * dead when it was simply inert in this mode. Keyed by mode so a reader of the
+ * table can tell "this weight was zero" from "this weight was not consulted".
+ */
+export function weightsConsumedBy(
+  fusionMode: string,
+  profiledWeights: ScoringWeights,
+  entityBoostWeight: number,
+): Record<string, number> {
+  if (fusionMode === 'additive') {
+    return { entityBoostWeight };
+  }
+  return { ...profiledWeights };
+}
+
+/**
  * Packet A: rank using Mem0 additive fusion (mem0/utils/scoring.py).
  * Replaces the weighted-sum scoring path when hybridFusionMode='additive'.
  * Other scoring components (provenance, freshness, confirmedBonus, contradictionPenalty)
@@ -145,17 +169,25 @@ function rankAdditive(
  * and earlier than nowIso. Returns the set of memory IDs to drop (so caller
  * can compute the count for telemetry).
  */
-function getInvalidatedIds(db: Database.Database, candidateIds: string[], nowIso: string): Set<string> {
+function getInvalidatedIds(db: Database.Database, candidateIds: string[], nowIso: string, userId: string): Set<string> {
   if (candidateIds.length === 0) return new Set();
   const placeholders = candidateIds.map(() => '?').join(',');
+  // B2: every other query in retrieve() is scoped by userId and this one was
+  // not, so the bi-temporal post-filter was the single path through retrieve
+  // that reached memories without a tenant. The candidates arrive from queries
+  // that were already scoped, which is exactly the reasoning that lets a
+  // boundary rot: the statement carries its own predicate or it does not have
+  // one. Declaring it as debt instead would have frozen the one path the
+  // boundary was installed to close.
   const rows = db
     .prepare(
       `SELECT id FROM memories
        WHERE id IN (${placeholders})
+         AND user_id = ?
          AND invalid_at IS NOT NULL
          AND invalid_at <= ?`,
     )
-    .all(...candidateIds, nowIso) as Array<{ id: string }>;
+    .all(...candidateIds, userId, nowIso) as Array<{ id: string }>;
   return new Set(rows.map((r) => r.id));
 }
 
@@ -237,12 +269,17 @@ export async function retrieve(
   repo: IMemoryRepository,
   query: string,
   config: Config,
-  limit?: number,
-  deps?: {
+  limit: number | undefined,
+  deps: {
     stoneStore?: StoneStore;
     callLLM?: (prompt: string) => Promise<string>;
-    /** Packet 0: per-tenant scoping. Defaults to 'system' for benchmarks/MCP. */
-    userId?: string;
+    /**
+     * The tenant this retrieval reads for. AF-C09b, S323: required. It used to
+     * default to 'system' "for benchmarks/MCP", which served the system
+     * partition to any caller that named no tenant. A caller that really reads
+     * the system partition names SYSTEM_SCOPE.
+     */
+    userId: string;
     /**
      * S63 (B19-D): caller-supplied "now" timestamp in ISO 8601. When set,
      * overrides `new Date().toISOString()` for bi-temporal filtering, RRF
@@ -253,9 +290,20 @@ export async function retrieve(
      * undefined to keep current behavior. Brain #2044.
      */
     nowIso?: string;
+    /**
+     * Packet H T0.7: the conversation this retrieval belongs to, recorded on
+     * the telemetry row. The weight tuner pairs retrieval to follow-up turn by
+     * this id and discards every row that lacks one, so without it the tuner
+     * has no production input at all.
+     */
+    conversationId?: string;
   },
 ): Promise<RetrievalResult> {
-  const userId = deps?.userId ?? 'system';
+  // The type requires deps. The optional chain keeps a caller that arrives
+  // through `any` with no deps on this refusal instead of a TypeError, and the
+  // refusal runs before any search so nothing is read for it.
+  const userId = deps?.userId;
+  if (!userId) throw new ValidationError('retrieval tenant principal required', 'userId');
   const nowOverride = deps?.nowIso;
   const maxResults = limit ?? config.maxInjectedRules;
   const totalStart = performance.now();
@@ -272,12 +320,20 @@ export async function retrieve(
   // current-state queries get the filter, historical/list/temporal queries
   // need superseded facts retrievable. This fixes Bench 1 historical/list
   // dropping to 0% under BI_TEMPORAL_ENABLED=true.
+  // HISTORICAL INTENT. These query types are asking about what changed, what
+  // the sequence was, or what was true before, so a superseded fact is the
+  // answer rather than noise.
+  const HISTORICAL_QUERY_TYPES = ['temporal', 'temporal-multi-hop', 'coverage', 'synthesis', 'narrative'];
   const intentAwareFilter = config.biTemporalIntentAware !== false;
-  const applyBiTemporalFilter =
-    config.biTemporalEnabled &&
-    (!intentAwareFilter ||
-      !['temporal', 'temporal-multi-hop', 'coverage', 'synthesis', 'narrative'].includes(queryType));
+  const wantsHistory = intentAwareFilter && HISTORICAL_QUERY_TYPES.includes(queryType);
+  const applyBiTemporalFilter = config.biTemporalEnabled && !wantsHistory;
   const nowIso = applyBiTemporalFilter ? (nowOverride ?? engineNow()) : undefined;
+  // WITHHOLDING nowIso IS NOT A REQUEST FOR HISTORY, and treating it as one is
+  // what made this exemption a no-op for two months. Absent nowIso selected the
+  // statement carrying a flat `invalid_at IS NULL`, so no retrieval leg could
+  // return a superseded row and Bench 1 list scored 0.0 against 96.9 with the
+  // flag on. The intent is passed down explicitly now.
+  const includeInvalidated = wantsHistory;
 
   // --- A4: multi-hop query rewrite (flag-gated, off by default) ---
   // For multi-hop / temporal-multi-hop queries, ask the LLM for 2
@@ -296,15 +352,15 @@ export async function retrieve(
   const lexStart = performance.now();
   const lexicalCandidates =
     lexicalQueries.length <= 1
-      ? await searchLexical(repo, query, candidateLimit, userId, nowIso)
-      : await Promise.all(lexicalQueries.map((q) => searchLexical(repo, q, candidateLimit, userId, nowIso))).then(
-          (arrays) => arrays.reduce((acc, arr) => mergeCandidates(acc, arr), [] as (typeof arrays)[number]),
-        );
+      ? await searchLexical(repo, query, candidateLimit, userId, nowIso, includeInvalidated)
+      : await Promise.all(
+          lexicalQueries.map((q) => searchLexical(repo, q, candidateLimit, userId, nowIso, includeInvalidated)),
+        ).then((arrays) => arrays.reduce((acc, arr) => mergeCandidates(acc, arr), [] as (typeof arrays)[number]));
   const lexicalMs = performance.now() - lexStart;
 
   // --- Vector search ---
   const vecStart = performance.now();
-  const vectorCandidates = await searchVector(repo, query, candidateLimit, userId, nowIso);
+  const vectorCandidates = await searchVector(repo, query, candidateLimit, userId, nowIso, includeInvalidated);
   const vectorMs = performance.now() - vecStart;
 
   // S63 (B19-D): override always wins, even when bi-temporal filter is off.
@@ -338,7 +394,7 @@ export async function retrieve(
     (queryType === 'temporal' && onByDefault(process.env.ENTITY_SPLIT_TEMPORAL)) ||
     bridgeAllEnabled(queryType)
   ) {
-    const splitResults = await entitySplitRetrieval(repo, query, candidateLimit, nowIso);
+    const splitResults = await entitySplitRetrieval(repo, query, candidateLimit, nowIso, userId);
     entitySplitCandidates.push(...splitResults);
   }
 
@@ -378,10 +434,10 @@ export async function retrieve(
   }
 
   const injectable = filterInjectable(merged);
-  const expanded = await expandEntityQuery(repo, query, injectable, candidateLimit, nowIso);
+  const expanded = await expandEntityQuery(repo, query, injectable, candidateLimit, nowIso, userId);
   const withExpanded = expanded.length > 0 ? mergeCandidates(injectable, filterInjectable(expanded)) : injectable;
 
-  const inhibitions = await repo.getActiveInhibitions();
+  const inhibitions = await repo.getActiveInhibitions(userId);
   const afterInhibition = applyInhibition(
     withExpanded,
     inhibitions.map((m) => ({
@@ -409,6 +465,7 @@ export async function retrieve(
         db,
         afterInhibition.map((c) => c.id),
         nowOverride ?? engineNow(),
+        userId,
       );
       if (invalidated.size > 0) {
         biTemporalCandidates = afterInhibition.filter((c) => !invalidated.has(c.id));
@@ -429,7 +486,7 @@ export async function retrieve(
     if (droppedBySubject > 0) {
       biTemporalFiltered += droppedBySubject;
       log.debug(
-        { droppedBySubject, queryType, query: query.substring(0, 80) },
+        { droppedBySubject, queryType, ...loggableQuery(query) },
         'Plan 2.5b: dropped older subject-duplicates',
       );
     }
@@ -442,7 +499,7 @@ export async function retrieve(
     const dbAccessor = (repo as { getDatabase?: () => Database.Database }).getDatabase;
     if (dbAccessor) {
       const db = dbAccessor.call(repo);
-      entityBoosts = computeEntityBoosts(db, extractQueryEntities(query), 'system', {
+      entityBoosts = computeEntityBoosts(db, extractQueryEntities(query), userId, {
         enabled: true,
         boostWeight: config.entityBoostWeight,
         maxEntities: config.entityBoostMaxEntities,
@@ -493,9 +550,13 @@ export async function retrieve(
   }
 
   if (totalMs > 50) {
-    log.warn({ query, totalMs, lexicalMs, vectorMs, mergeAndScoreMs }, 'Retrieval exceeded 50ms SLO');
+    // S291: the query used to go in whole, at warn, on every retrieval past
+    // the latency SLO. That is an SLO line, so it fires on an ordinary day and
+    // lands in an unrotated file nothing erases.
+    const sloMsg = 'Retrieval exceeded 50ms SLO'; // [unmeasured: names the threshold, not a result]
+    log.warn({ ...loggableQuery(query), totalMs, lexicalMs, vectorMs, mergeAndScoreMs }, sloMsg);
   } else {
-    log.debug({ query, totalMs, candidatesReturned: ranked.length }, 'Retrieval complete');
+    log.debug({ ...loggableQuery(query), totalMs, candidatesReturned: ranked.length }, 'Retrieval complete');
   }
 
   // --- On-demand re-extraction trigger (tier 3) ---
@@ -506,17 +567,17 @@ export async function retrieve(
   let reextractedFacts: Array<{ subject: string; claim: string }> = [];
   if (reextractNeeded && deps?.stoneStore && deps?.callLLM) {
     log.info(
-      { query: query.substring(0, 80), topScore, candidateCount: ranked.length },
+      { ...loggableQuery(query), topScore, candidateCount: ranked.length },
       'Re-extraction triggered (thin retrieval)',
     );
     try {
       reextractedFacts = await executeReextraction(query, deps.stoneStore, deps.callLLM);
     } catch (err) {
-      log.error({ err, query: query.substring(0, 80) }, 'Re-extraction failed, proceeding without it');
+      log.error({ err, ...loggableQuery(query) }, 'Re-extraction failed, proceeding without it');
     }
   } else if (reextractNeeded) {
     log.info(
-      { query: query.substring(0, 80), topScore, candidateCount: ranked.length },
+      { ...loggableQuery(query), topScore, candidateCount: ranked.length },
       'Re-extraction triggered but deps not provided (no-op)',
     );
   }
@@ -532,7 +593,11 @@ export async function retrieve(
     query,
     query_type: queryType,
     user_id: userId,
-    conversation_id: deps?.stoneStore ? undefined : undefined, // wired by caller for now; future: thread from deps
+    // Packet H T0.7: both arms of this ternary used to be `undefined`, so every
+    // retrieval row carried a null conversation and the weight tuner skipped
+    // 100 pct of production rows (learn/weight-tuner.ts drops rows without one).
+    // dispatch.search has had the value all along and simply never passed it.
+    conversation_id: deps?.conversationId,
     candidates: ranked.slice(0, STORED_CANDIDATES_CAP).map((c) => ({
       id: c.id,
       claim_excerpt: c.candidate.record.claim.slice(0, CLAIM_EXCERPT_LEN),
@@ -540,7 +605,12 @@ export async function retrieve(
       breakdown: { ...c.scoreBreakdown },
     })),
     candidates_total: ranked.length,
-    weights: { ...profiledWeights },
+    // Packet H T0.4: log the weights the ACTIVE mode consumes, not the full
+    // linear set regardless of mode. Additive fusion reads exactly one weight;
+    // logging the other seven alongside it is what made half the weight mass
+    // look inert when it was simply not this mode's input.
+    weights: weightsConsumedBy(config.hybridFusionMode, profiledWeights, config.entityBoostWeight),
+    fusion_mode: config.hybridFusionMode,
     duration_ms: Math.round(totalMs * 100) / 100,
   });
 

@@ -62,17 +62,7 @@ else
   warn "Branch out of sync with origin (local $LOCAL, remote $REMOTE)"
 fi
 
-# 3. Verify-golden-config
-if [ -x scripts/verify-golden-config.sh ]; then
-  if bash scripts/verify-golden-config.sh >/tmp/_vgc.log 2>&1; then
-    ok "Golden config verified"
-  else
-    warn "verify-golden-config.sh FAILED:"
-    tail -10 /tmp/_vgc.log
-  fi
-else
-  warn "verify-golden-config.sh missing"
-fi
+# 3. Golden-config verification runs in the private engine repository.
 
 # 3.5. Bench honesty doctrine (S64), CHEAT_LOG.md must exist and be referenced
 # before any runner change. Surface its mtime so it's hard to ignore.
@@ -81,6 +71,54 @@ if [ -f CHEAT_LOG.md ]; then
   ok "CHEAT_LOG.md present (last touched $CHEAT_LOG_DATE), read before changing any runner"
 else
   warn "CHEAT_LOG.md MISSING, bench honesty doctrine has been deleted. Restore from git history before running any bench."
+fi
+
+# 3.55. Supersession end to end (S108). The S80 defect, retrieval surfacing a
+# superseded row, was recorded OPEN on 2026-06-09 and is 6 of 6 today. It closed
+# between those dates and nothing recorded it, because this eval was bound to
+# nothing. Run before a paid bench, where a broken supersession path is most
+# expensive. Skipped in --info-only, since it takes about a minute.
+if [ $INFO_ONLY -eq 0 ]; then
+  if [ -f scripts/eval-supersession.ts ]; then
+    # The default ./models path is empty on a fresh parity clone, so resolve a
+    # real model rather than let the eval fail for a reason unrelated to
+    # supersession. An unresolved model is a REFUSAL, not a skip.
+    SUP_MODEL="${MODEL_PATH:-}"
+    # An explicitly set MODEL_PATH that does not exist is its own failure and
+    # must be named as one. The first version let it fall through to the eval,
+    # which died on the model and got reported as "the retrieval filter has
+    # regressed": a true failure with a false cause, which sends the reader
+    # hunting a bug that does not exist.
+    if [ -n "$SUP_MODEL" ] && [ ! -f "$SUP_MODEL" ]; then
+      warn "supersession eval NOT RUN: MODEL_PATH points at a file that does not exist ($SUP_MODEL). This is a model problem, NOT a supersession regression."
+      SUP_MODEL="SKIP"
+    fi
+    if [ -z "$SUP_MODEL" ]; then
+      for c in ./models/bge-small-en-v1.5.onnx \
+               /root/demiurge-dogfood/models/bge-small-en-v1.5.onnx \
+               /root/demiurge/models/bge-small-en-v1.5.onnx; do
+        [ -f "$c" ] && { SUP_MODEL="$c"; break; }
+      done
+    fi
+    if [ "$SUP_MODEL" = "SKIP" ]; then
+      :
+    elif [ -z "$SUP_MODEL" ]; then
+      warn "supersession eval NOT RUN: no embedding model found. Set MODEL_PATH. Absent is a refusal, not a skip."
+    elif MODEL_PATH="$SUP_MODEL" timeout 300 npx tsx scripts/eval-supersession.ts > /tmp/_evalsup.$$.log 2>&1; then
+      ok "supersession end to end: $(grep -oE '[0-9]+ pass / [0-9]+ fail' /tmp/_evalsup.$$.log | tail -1)"
+    elif ! grep -qaE '^(PASS|FAIL)' /tmp/_evalsup.$$.log; then
+      # The eval never reached its first check, so it proves nothing either way.
+      # Reporting this as a regression would be a false cause.
+      warn "supersession eval DID NOT START, so supersession is unverified. This is not a regression, it is a missing run:"
+      tail -4 /tmp/_evalsup.$$.log
+    else
+      warn "supersession eval RAN AND FAILED. Write-side demotion or the retrieval filter has regressed:"
+      grep -aE '^(PASS|FAIL)' /tmp/_evalsup.$$.log | tail -8
+    fi
+    rm -f /tmp/_evalsup.$$.log
+  else
+    warn "scripts/eval-supersession.ts MISSING. Supersession is unverified before a paid run."
+  fi
 fi
 
 # 3.6. Bench launcher imports must resolve (S65 lesson)
@@ -104,13 +142,60 @@ else
 fi
 
 # 5. Bench in flight on this host
-INFLIGHT=$(pgrep -af 'tsx.*benchmark|tsx.*runner' 2>/dev/null | grep -v defunct | grep -v pre-bench-gate | wc -l)
-if [ "$INFLIGHT" -gt 0 ]; then
+#
+# A CHECK MUST NOT MATCH ITS OWN RUN. This counted every process whose command
+# line looks like a bench and excluded only `pre-bench-gate`, so launching
+# through `scripts/bench.sh` refused itself: the gate runs inside the launcher
+# and the launcher's own process tree matched. The S87 handoff already warned
+# that `pgrep -f` self-matches when polling long jobs, and nothing connected
+# that warning to the gate that does it.
+#
+# Own PID and every ancestor are excluded, which is the process tree this run
+# is part of. Anything left is genuinely another bench. The refusal names what
+# it found, because a count alone sends the reader to hunt for a process the
+# gate already had in hand.
+SELF_TREE=" $$ "
+__pid=$$
+while [ "$__pid" -gt 1 ]; do
+  __pid=$(ps -o ppid= -p "$__pid" 2>/dev/null | tr -d ' ')
+  [ -n "$__pid" ] || break
+  SELF_TREE="$SELF_TREE$__pid "
+done
+INFLIGHT_LINES=""
+while read -r __line; do
+  [ -n "$__line" ] || continue
+  __lpid=${__line%% *}
+  case "$SELF_TREE" in
+    *" $__lpid "*) continue ;;
+  esac
+  INFLIGHT_LINES="$INFLIGHT_LINES$__line
+"
+done <<EOF_INFLIGHT
+$(pgrep -af 'tsx.*benchmark|tsx.*runner' 2>/dev/null | grep -v defunct | grep -v pre-bench-gate)
+EOF_INFLIGHT
+INFLIGHT=$(printf '%s' "$INFLIGHT_LINES" | grep -c . || true)
+if [ "${INFLIGHT:-0}" -gt 0 ]; then
   warn "Other bench process running on this host. Per S47 W-72: never parallel-run benches on CAX11."
-  pgrep -af 'tsx.*benchmark|tsx.*runner' | grep -v defunct | head -5
+  printf '%s' "$INFLIGHT_LINES" | head -5 | sed 's/^/    /'
 else
-  ok "No other bench in flight on this host"
+  ok "No other bench in flight on this host (own process tree excluded)"
 fi
+
+# BENCH TO PROFILE, declared once. Two blocks below need this mapping, and a
+# second copy of it is the drift shape this gate exists to catch.
+case "$BENCH" in
+  locomo*) PROFILE=locomo ;;
+  beam*) PROFILE=beam ;;
+  lme*|longmemeval*) PROFILE=lme ;;
+  clonemem*) PROFILE=clonemem ;;
+  mab*) PROFILE=mab ;;
+  dialsim*) PROFILE=dialsim ;;
+  frame-*) PROFILE=frame ;;
+  vault*) PROFILE=vault ;;
+  paraphrase*) PROFILE=paraphrase ;;
+  ece-brier*|ece_brier*) PROFILE=ece_brier ;;
+  *) PROFILE=product ;;
+esac
 
 # 6. Required env per bench (the bench will silently misbehave without these)
 # Per S59A #2030: TEST_MODE=true was missing from LOCOMO launcher → consensus
@@ -148,9 +233,23 @@ if [ -n "$BENCH" ]; then
       if [ "$SHELL_VAL" = "$VAL" ]; then
         SHELL_HAS=1
       fi
-      if [ $LAUNCHER_HAS -eq 1 ] || [ $SHELL_HAS -eq 1 ]; then
+      # A PIN IS A SATISFIER. The grep above looks for a literal assignment in
+      # the launcher text, and beam sets TEST_MODE through ensureBenchEnv, whose
+      # profile pins it. Matching text against a mechanism that runs in process
+      # refused a launch over a variable that was guaranteed at runtime. The pin
+      # only counts when the launcher actually applies the profile, which is the
+      # second half of the bench-env audit below.
+      PROFILE_HAS=0
+      if [ -x ./node_modules/.bin/tsx ] && [ -f scripts/bench-profile-value.ts ]; then
+        PINNED=$(./node_modules/.bin/tsx scripts/bench-profile-value.ts "$PROFILE" "$KEY" 2>/dev/null)
+        if [ "$PINNED" = "$VAL" ] && [ -n "$LAUNCHER" ] && [ -f "$LAUNCHER" ] \
+           && grep -q "ensureBenchEnv" "$LAUNCHER"; then
+          PROFILE_HAS=1
+        fi
+      fi
+      if [ $LAUNCHER_HAS -eq 1 ] || [ $SHELL_HAS -eq 1 ] || [ $PROFILE_HAS -eq 1 ]; then
         ALTERNATIVES_SAT=1
-        ok "Required env $ALT present (launcher=$LAUNCHER_HAS shell=$SHELL_HAS)"
+        ok "Required env $ALT present (launcher=$LAUNCHER_HAS shell=$SHELL_HAS profile=$PROFILE_HAS)"
         break
       fi
     done
@@ -166,23 +265,33 @@ fi
 # forgot ensureBenchEnv(), runners invoked outside launchers, and any
 # .env leaks the user-eyeball-grep above missed.
 if [ -n "$BENCH" ] && [ -f scripts/audit-bench-env.ts ]; then
-  # Map full bench-name to profile-name
-  case "$BENCH" in
-    locomo*) PROFILE=locomo ;;
-    beam*) PROFILE=beam ;;
-    lme*|longmemeval*) PROFILE=lme ;;
-    clonemem*) PROFILE=clonemem ;;
-    mab*) PROFILE=mab ;;
-    dialsim*) PROFILE=dialsim ;;
-    frame-*) PROFILE=frame ;;
-    vault*) PROFILE=vault ;;
-    paraphrase*) PROFILE=paraphrase ;;
-    ece-brier*|ece_brier*) PROFILE=ece_brier ;;
-    *) PROFILE=product ;;
-  esac
   if [ -x ./node_modules/.bin/tsx ]; then
-    AUDIT_OUT=$(./node_modules/.bin/tsx scripts/audit-bench-env.ts "$PROFILE" 2>&1)
+    # The launcher is passed so the audit can check the call site as well as
+    # the profile. Without it the audit can only prove the profile satisfies
+    # itself, which is half the question.
+    AUDIT_OUT=$(./node_modules/.bin/tsx scripts/audit-bench-env.ts "$PROFILE" "${LAUNCHER:-}" 2>&1)
     AUDIT_RC=$?
+    # Prerequisites that a file check passes and first use fails. Two bench runs
+    # were lost to exactly that, with no error in either log: a native module
+    # built for the wrong Node ABI, and an ONNX model linked without its
+    # tokenizer. Both degraded silently and produced plausible wrong numbers.
+    # This exercises rather than inspects. Exit 2 means a check could not run,
+    # which is neither a pass nor a failure and gets its own finding.
+    if [ -f scripts/pre-spend-probe.ts ]; then
+      PROBE_OUT=$(./node_modules/.bin/tsx scripts/pre-spend-probe.ts "$BENCH" 2>&1)
+      PROBE_RC=$?
+      echo "$PROBE_OUT" | sed 's/^/    /'
+      if [ $PROBE_RC -eq 0 ]; then
+        ok "Pre-spend prerequisites exercised and passing"
+      elif [ $PROBE_RC -eq 2 ]; then
+        warn "Pre-spend probe could not run every check. Resolve before spending."
+      else
+        warn "Pre-spend prerequisites FAILED. Do not launch; the run would produce plausible wrong numbers."
+      fi
+    else
+      warn "scripts/pre-spend-probe.ts missing, no prerequisite exercise performed"
+    fi
+
     if [ $AUDIT_RC -eq 0 ]; then
       ok "Bench-env profile '$PROFILE' clean"
     else
@@ -241,9 +350,9 @@ if [ -n "$LAUNCHER" ] && [ -f "$LAUNCHER" ]; then
     case "$V" in
       LOG|ARGS|PATH|HOME|NODE_ENV|DEMIURGE_API_KEY|DB_PATH|LOG_LEVEL|EXIT|LIMIT_QA|RERANK|GATING|REQUIRED_ENV|REQ|KEY|VAL|LAUNCHER_HAS|SHELL_HAS|SHELL_VAL|RECENT|BUDGET_INFO) continue ;;
     esac
-    # Killed flags set defensively to false. verify-golden-config.sh checks them, no src/ consumer needed.
+    # Killed flags set defensively to false. The private golden-config check reads them, no src/ consumer needed.
     case "$V" in
-      BRUTE_FORCE_ENABLED|RAR_ENABLED) info "$V kill-sentinel (verify-golden checks)"; continue ;;
+      BRUTE_FORCE_ENABLED|RAR_ENABLED) info "$V kill-sentinel (checked by the private golden-config check)"; continue ;;
     esac
     HITS=$(grep -rl "process\.env\.$V" src/ scripts/ 2>/dev/null | head -1)
     if [ -z "$HITS" ]; then
@@ -304,6 +413,66 @@ if [ $INFO_ONLY -eq 1 ]; then
   fi
   exit 0
 fi
+# 7. The seeded store, verified before the eval spends money.
+# store-verify.py was written for exactly this moment and, on the first
+# trigger-coverage sweep, was found to be invoked by nothing. It ran when
+# somebody remembered, which for a control in front of a paid run is the same as
+# not having one. Its own header records why it is v3: v1 counted predicate tags
+# the result text never carries, so the check could not fail, and v2 reported 14
+# rate-limited reads as data contamination. A store that is wrong here produces
+# plausible numbers that the scorecard, VARIANCE and the anti-regression gate all
+# read as real.
+# Skipped rather than failed when the tool is absent, because this repo can be
+# checked out on a host that has no operator tooling, and a gate that refuses for a
+# missing sibling is a gate people disable.
+# VENDORED, not reached across to another repo. #260 pointed this at
+# the operator's store-verify.py and closed the trigger-coverage item. At S114
+# that path held no such file on CAX11, the directory did not exist at all on
+# CAX21, and the ops host had the tool but none of the fixture, token or proxy it
+# needs. The gate printed "not on this host, skipped" on every host that can run
+# a bench, so the control had never run anywhere, and the two copies that did
+# exist had already drifted from each other. A sibling repo needs a deploy step,
+# a drift check and a mapping; the tool living here needs none of them.
+SV="$(cd "$(dirname "$0")" && pwd)/store-verify.py"
+
+# ABSENT IS A REFUSAL, NOT A SKIP. FAIL was left untouched on the missing branch,
+# so a paid run went ahead unverified behind one line of output nobody reads. A
+# store that is wrong here writes plausible numbers that the scorecard, VARIANCE
+# and the anti-regression gate all treat as real, which is the entire reason
+# this control exists. Its absence is exactly when that matters most.
+# WHICH BENCHES HAVE A STORE TO VERIFY. store-verify reads a store that was
+# seeded BEFORE the run, through a local proxy, using the
+# subset fixture. Only the stale-memory family works that
+# way. Every other bench seeds its own :memory: store inside the run, so there
+# is no external store in existence at gate time and nothing for this check to
+# read. On 2026-09-12 the gate refused a BEAM launch on CAX21 for a missing
+# token belonging to a proxy that host does not run, which is a refusal that
+# cannot be satisfied and teaches people to pass --info-only.
+#
+# INAPPLICABLE IS NOT A SKIP. The bench is named, the reason is printed, and a
+# store-backed bench with a broken verifier still refuses exactly as before.
+STORE_BACKED=""
+case "$BENCH" in
+  amb|stale-memory|stale_memory|amb-*) STORE_BACKED=1 ;;
+esac
+
+echo "--- 7. seeded store verification ---"
+if [ -z "$STORE_BACKED" ]; then
+  echo "    NO EXTERNAL STORE: ${BENCH:-this bench} seeds its own store inside the run,"
+  echo "    so there is nothing seeded ahead of it to verify. The check is for the"
+  echo "    stale-memory family, which reads a store seeded before the run."
+elif [ ! -f "$SV" ]; then
+  echo "    STORE VERIFICATION UNAVAILABLE: no $SV."
+  echo "    Nothing was verified, and verifying nothing is not a pass (G-082)."
+  FAIL=1
+elif python3 "$SV" 2>&1 | tail -5; then
+  echo "    store verified"
+else
+  echo "    STORE VERIFICATION FAILED. A paid run over a wrong store writes"
+  echo "    plausible numbers into the archive that three other gates trust."
+  FAIL=1
+fi
+
 if [ $FAIL -eq 0 ]; then
   echo '=== GATE PASSED. Safe to launch bench. ==='
   exit 0

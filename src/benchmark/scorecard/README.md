@@ -6,7 +6,7 @@ what the engine does (spec §8). Generalizes the single-slice prototype
 `scripts/hallucination-scorecard.py` to every bench, one unified cross-bench
 taxonomy, a measured variance layer, and an unskippable gate.
 
-Spec: `docs/internal/SCORECARD_CC_PACKET.md` (§1 to 14).
+Spec: `docs/internal/SCORECARD_CC_PACKET.md` (§1-14).
 
 ## Run it
 
@@ -98,6 +98,6 @@ roadmap, is **not a confirmed regression on the measured evidence**: the one
 same-config group with n≥3 (commit `c3f8585`, n=4) measures σ≈6pp empirically
 (binomial-floored to ≈8pp), the "95%" peak is a single unreplicated run, and the
 head value (76.2%) sits inside the measured noise band. The same scan flags
-locomo at commit `167bf23` as run-unstable (5 of 6 runs scored 0.0%), and lists
+locomo at commit `167bf23` as run-unstable (five of its six runs scored zero), and lists
 122 (bench, config, Q-tier) groups that need fresh repeats before their sigma is
 knowable. See `scorecard/VARIANCE.md`.

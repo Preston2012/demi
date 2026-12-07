@@ -269,6 +269,15 @@ function buildScenarioForPattern(pattern: AttributionPatternId, entity: string, 
           expectedSource: 'document_upload_2024-04-10',
           expectedDate: '2024-04-10',
           alternateAcceptableSources: ['conversation_2024-04-01'],
+          // S93. The two axes disagreed about what a correct answer is. The
+          // comment above and alternateAcceptableSources both say either
+          // duplicate source is acceptable, and the source check honoured that,
+          // but the date check accepted only 2024-04-10. So an answer that
+          // correctly cited conversation_2024-04-01 scored sourceCorrect true
+          // and dateCorrect false, and `correct` needs both. Measured: all 26
+          // failures cited exactly that pair. The date the fixture accepts must
+          // follow the source it accepts.
+          alternateAcceptableDates: ['2024-04-01'],
         },
       };
       return { facts, query, expectedFactIndex: 1 };

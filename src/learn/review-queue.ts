@@ -1,6 +1,7 @@
 import type { IMemoryRepository } from '../repository/interface.js';
 import type { MemoryRecord } from '../schema/memory.js';
 import { createLogger } from '../config.js';
+import { loggableContent } from '../config/content-capture.js';
 
 const logger = createLogger('review-queue');
 
@@ -44,7 +45,8 @@ export function createReviewQueue(repo: IMemoryRepository): ReviewQueueService {
         },
         userId,
       );
-      logger.info(`Review decision: ${action} on ${memoryId}${reason ? ` (${reason})` : ''}`);
+      // B6: the reason is free text, so a hashed field and not the message.
+      logger.info({ action, memoryId, ...(reason ? loggableContent('reason', reason) : {}) }, 'Review decision');
     },
 
     sampleForSpotCheck(memories: MemoryRecord[], rate = 0.1): MemoryRecord[] {

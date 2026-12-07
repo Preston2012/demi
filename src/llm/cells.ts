@@ -38,6 +38,12 @@ export type Cell =
  * citations below. Telemetry re-orders from here; bench model-pins override the
  * chain entirely (single model, no failover) so the unrouted sweep stays valid.
  */
+/**
+ * S96 2026-08-23: deepseek-chat still appears below because these chains are a
+ * MEASURED RANKING of all six providers and the suite asserts that shape. It is
+ * banned at the filter instead, by PROVIDER_DENYLIST in provider-availability.ts,
+ * so nothing routes to it while the measured order stays intact and honest.
+ */
 export const CELL_CHAINS: Record<Cell, readonly string[]> = {
   // nano wins overall 55.1 + single-hop 51.8
   extraction: [
