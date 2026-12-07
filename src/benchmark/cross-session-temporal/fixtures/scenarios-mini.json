@@ -532,7 +532,7 @@
           "session_idx": 5,
           "fact_idx": 0,
           "theme": "food",
-          "claim": "Picked up massaman curry on the way home - that was brunch.",
+          "claim": "Picked up massaman curry on the way home — that was brunch.",
           "distinctive": [
             "massaman curry",
             "brunch"
@@ -1477,7 +1477,7 @@
           "session_idx": 15,
           "fact_idx": 0,
           "theme": "food",
-          "claim": "Picked up fish and chips on the way home - that was brunch.",
+          "claim": "Picked up fish and chips on the way home — that was brunch.",
           "distinctive": [
             "fish and chips",
             "brunch"
@@ -1489,7 +1489,7 @@
           "session_idx": 15,
           "fact_idx": 1,
           "theme": "food",
-          "claim": "Picked up gnocchi on the way home - that was late-night snack.",
+          "claim": "Picked up gnocchi on the way home — that was late-night snack.",
           "distinctive": [
             "gnocchi",
             "late-night snack"
@@ -1513,7 +1513,7 @@
           "session_idx": 15,
           "fact_idx": 3,
           "theme": "food",
-          "claim": "Picked up kibbeh on the way home - that was late-night snack.",
+          "claim": "Picked up kibbeh on the way home — that was late-night snack.",
           "distinctive": [
             "kibbeh",
             "late-night snack"
@@ -1549,7 +1549,7 @@
           "session_idx": 15,
           "fact_idx": 6,
           "theme": "food",
-          "claim": "Picked up bobotie on the way home - that was late-night snack.",
+          "claim": "Picked up bobotie on the way home — that was late-night snack.",
           "distinctive": [
             "bobotie",
             "late-night snack"

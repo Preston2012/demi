@@ -111,7 +111,7 @@ __pycache__/
 *.pyc
 
 # .env matches exactly one filename. A prefixed or suffixed variant walks past
-# it. Applied by fleet-adopt.sh; edit there, not here.
+# it.
 .env.*
 *.env
 *.key

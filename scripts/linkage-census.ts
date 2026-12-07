@@ -17,8 +17,8 @@
  *
  * WHAT IT DOES NOT MEAN. The subject concentration section reports the shape of
  * whatever store it is pointed at, and a store's shape is partly its writer.
- * The dogfood store takes its subjects from brain-write.sh, which supplies a
- * category, so its slots read as folders. A store written by the extractor
+ * The dogfood store takes its subjects from the author's write wrapper, which
+ * supplies a category, so its slots read as folders. A store written by the extractor
  * assigns attribute subjects and will not look like this. Run it against the
  * store you intend to reason about, and never carry one store's numbers to
  * another.

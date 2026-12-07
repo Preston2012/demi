@@ -12,15 +12,7 @@
     "build": "tsc",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:coverage": "vitest run --coverage",
-    "lint": "eslint src/",
-    "lint:fix": "eslint src/ --fix",
     "typecheck": "tsc --noEmit",
-    "typecheck:scripts": "tsc --noEmit -p tsconfig.scripts.json",
-    "format": "prettier --write src/",
-    "format:check": "prettier --check src/",
     "backup": "bash scripts/backup.sh",
     "export": "bash scripts/export-brain.sh",
     "setup": "bash scripts/setup.sh",
@@ -37,8 +29,7 @@
     "eval:supersession": "tsx scripts/eval-supersession.ts",
     "replay:dedup": "tsx scripts/replay-dedup-threshold.ts",
     "analyze:weights": "tsx scripts/analyze-retrieval-weights.ts",
-    "sbom": "bash scripts/generate-sbom.sh",
-    "prepare": "node scripts/install-hooks.mjs"
+    "sbom": "bash scripts/generate-sbom.sh"
   },
   "engines": {
     "node": ">=24.7.0"

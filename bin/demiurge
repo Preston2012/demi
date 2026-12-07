@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# demiurge CLI wrapper. Resolves repo root from bin/ and execs the compiled
+# CLI entry point. Built artifacts must exist (run `npm run build` first).
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. && pwd)"
+exec node "$DIR/dist/cli/index.js" "$@"

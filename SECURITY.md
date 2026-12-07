@@ -53,16 +53,16 @@ In scope:
 - The REST admin API (`src/rest/`).
 - The MCP adapter (`src/mcp/`).
 - The telemetry subsystem (`src/telemetry/`, `src/security/`).
-- The bundled SBOM tooling and CI configuration that affects what ships.
+- The bundled SBOM tooling.
 
 Out of scope:
 
 - Vulnerabilities in third-party dependencies - please report those to
   the upstream maintainers. demiurge tracks production dependency CVEs
-  via `npm audit` in CI and the policy in
+  via `npm audit` in the private engine repository's CI and the policy in
   [`docs/security/dependency-policy.md`](docs/security/dependency-policy.md).
-- GitHub Actions workflow issues outside this repository's own
-  `.github/workflows/`.
+- CI and GitHub Actions configuration, which this repository does not
+  publish.
 - Findings that require physical access to a deployment.
 - Social engineering of maintainers or operators.
 - Denial of service from a malicious operator with full admin

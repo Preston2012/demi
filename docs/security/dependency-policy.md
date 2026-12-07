@@ -40,7 +40,8 @@ list in the same commit.
 
 ## `npm audit` is a CI gate
 
-`.github/workflows/ci.yml` runs two audit steps after lint:
+The CI workflow in the private engine repository (not published here)
+runs two audit steps after lint:
 
 1. `npm audit --audit-level=high --omit=dev`, the production-only
    audit. The intent is to **block merge** on a new high or critical
