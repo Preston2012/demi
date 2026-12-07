@@ -1,6 +1,6 @@
 version: 2
 
-# Dependabot for this repository: security fixes only.
+# Fleet Dependabot standard (S426, Preston 2026-11-15). This repo: security fixes only.
 # Why: the public mirror; it takes its dependencies from the engine.
 #
 # - open-pull-requests-limit 0 turns routine version updates off. Security fixes still open
