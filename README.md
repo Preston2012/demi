@@ -6,7 +6,7 @@ Demiurge gives an AI agent durable memory across sessions, built on one inversio
 
 It speaks MCP and REST, stores to SQLite, embeds locally, encrypts at rest, and runs on a 4 GB ARM machine that costs about $6 a month.
 
-The paper describing the design, its results and its corrections is in [`docs/paper/`](docs/paper/).
+The paper describing the design, its results and its corrections is in [`docs/paper/`](docs/paper/) and on [Academia.edu](https://independent.academia.edu/PrestonWinters3).
 
 ---
 
@@ -110,4 +110,4 @@ A request, not a license term: please do not use this code or its documentation 
 
 ## Author
 
-**Preston Winters** · [@Preston2012](https://github.com/Preston2012)
+**Preston Winters** · [@Preston2012](https://github.com/Preston2012) · [Academia.edu](https://independent.academia.edu/PrestonWinters3)
