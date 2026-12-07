@@ -56,7 +56,7 @@ fi
 echo ""
 echo "================================================================"
 echo "If both PASS, mark D2 + A5 as DEPLOYED-VERIFIED in STATE.md and"
-echo "brain-write the verification (e.g. 'D2 TEMPORAL_NORMALIZE confirmed"
+echo "Record the verification (e.g. 'D2 TEMPORAL_NORMALIZE confirmed"
 echo "decommissioned at ad30d77' and 'A5 LME date-anchoring confirmed"
 echo "in-band per-session at ad30d77')."
 echo "================================================================"

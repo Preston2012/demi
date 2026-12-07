@@ -508,7 +508,7 @@ export async function addMemory(
     // this flag is a no-op and turning it on would prove nothing.
     //
     // Scope, because the distinction is the whole point: that is a statement
-    // about the dogfood store, whose subjects come from brain-write.sh. Bench
+    // about the dogfood store, whose subjects come from the author's write wrapper. Bench
     // stores take their subjects from the extractor, so the conflict path does
     // fire there and the flag is a real change. Do not read one as the other.
     // getRecentCorrections carries an explicit workaround comment for

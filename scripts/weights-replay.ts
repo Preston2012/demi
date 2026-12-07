@@ -7,7 +7,7 @@
  * while prod and dogfood run 0.15 / 0.1 / 0.15. Turning them on is the obviously
  * correct end state and it is exactly what must not be done casually: if the
  * retrieved set moves, every archived number was produced under a retrieval the
- * fleet does not run, and no future run is comparable to the archive.
+ * production does not run, and no future run is comparable to the archive.
  *
  * That question is answerable without spending anything. Retrieval is a pure
  * read over a seeded store. Only the ANSWER step costs money, and this never
@@ -31,7 +31,7 @@
  *   sets move on a small tail                  -> the archive is comparable in
  *       aggregate; name the tail and rule on it
  *   sets move broadly                          -> the archive was produced under
- *       a retrieval the fleet does not run, and a re-baseline is required before
+ *       a retrieval production does not run, and a re-baseline is required before
  *       any run at golden weights is compared to it
  *
  * WHAT THIS DOES NOT MEASURE (G-062). It measures the RETRIEVED SET, not the
@@ -70,7 +70,7 @@ for (const k of PROVIDER_KEYS) {
   delete process.env[k];
 }
 
-/** The bench host's values, and the fleet's. Stated once, used for both arms. */
+/** The bench host's values, and production's. Stated once, used for both arms. */
 const ZEROED = { provenanceWeight: 0, freshnessWeight: 0, confirmedBonus: 0 };
 const GOLDEN = { provenanceWeight: 0.15, freshnessWeight: 0.1, confirmedBonus: 0.15 };
 /**

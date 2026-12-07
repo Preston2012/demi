@@ -58,7 +58,7 @@ const WAIVERS = [
     name: 'TELEMETRY_BODY_CAPTURE',
     reason:
       'records request bodies, and on prod a request body IS an end-user memory. ' +
-      'Arming it fleet-wide would make the product log its users content because a ' +
+      'Arming it on every deployment would make the product log its users content because a ' +
       'benchmark wanted more data. Armed per host on dogfood only, where the only user is me.',
     date: '2026-08-29',
   },

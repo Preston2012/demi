@@ -62,17 +62,7 @@ else
   warn "Branch out of sync with origin (local $LOCAL, remote $REMOTE)"
 fi
 
-# 3. Verify-golden-config
-if [ -x scripts/verify-golden-config.sh ]; then
-  if bash scripts/verify-golden-config.sh >/tmp/_vgc.log 2>&1; then
-    ok "Golden config verified"
-  else
-    warn "verify-golden-config.sh FAILED:"
-    tail -10 /tmp/_vgc.log
-  fi
-else
-  warn "verify-golden-config.sh missing"
-fi
+# 3. Golden-config verification runs in the private engine repository.
 
 # 3.5. Bench honesty doctrine (S64), CHEAT_LOG.md must exist and be referenced
 # before any runner change. Surface its mtime so it's hard to ignore.
@@ -360,7 +350,7 @@ if [ -n "$LAUNCHER" ] && [ -f "$LAUNCHER" ]; then
     case "$V" in
       LOG|ARGS|PATH|HOME|NODE_ENV|DEMIURGE_API_KEY|DB_PATH|LOG_LEVEL|EXIT|LIMIT_QA|RERANK|GATING|REQUIRED_ENV|REQ|KEY|VAL|LAUNCHER_HAS|SHELL_HAS|SHELL_VAL|RECENT|BUDGET_INFO) continue ;;
     esac
-    # Killed flags set defensively to false. verify-golden-config.sh checks them, no src/ consumer needed.
+    # Killed flags set defensively to false. the private golden-config check reads them, no src/ consumer needed.
     case "$V" in
       BRUTE_FORCE_ENABLED|RAR_ENABLED) info "$V kill-sentinel (verify-golden checks)"; continue ;;
     esac

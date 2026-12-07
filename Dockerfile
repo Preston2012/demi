@@ -33,14 +33,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 make g+
     && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json tsconfig.json ./
-# S96: npm runs the `prepare` lifecycle during `npm ci`, and prepare is
-# `node scripts/install-hooks.mjs`. Without this line the file is not in the
-# build context yet and `npm ci` dies with Cannot find module. It broke on the
-# commit that replaced husky with the installer, stayed broken for eight
-# commits, and nothing noticed because CI never built the image. The script
-# itself handles a context with no .git: it prints that hooks were not wired and
-# exits 0, which is exactly what a Docker build should see.
-COPY scripts/install-hooks.mjs scripts/install-hooks.mjs
 RUN npm ci
 
 COPY src/ src/
